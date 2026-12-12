@@ -1,0 +1,94 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cr-ca1-ablation"
+version = "0.1.0"
+description = "Analysis and figure code for the paper on the ablation of Cajal-Retzius cells and hippocampal CA1."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "Sachuriga" }]
+dependencies = [
+    "numpy",
+    "scipy",
+    "pandas",
+    "matplotlib",
+    "seaborn",
+    "astropy",
+    "quantities",
+    "pycircstat",
+    "scikit-image",
+    "scikit-learn",
+    "statsmodels",
+    "h5py",
+]
+
+[project.optional-dependencies]
+# Conversion of recordings to NWB, preprocessing, postprocessing, quality metrics.
+nwb = [
+    "pynwb",
+    "neuroconv",
+    "spikeinterface",
+    "probeinterface",
+    "python-dateutil",
+]
+# Analysis and figure modules that work on the NWB files and the tables.
+analysis = [
+    "pynapple",
+    "elephant",
+    "neurochat",
+    "tensorpac",
+    "scikit-posthocs",
+    "joblib",
+    "tqdm",
+    "openpyxl",
+    "tabulate",
+    "PyPDF2",
+    "pillow",
+]
+# Outlines of S3 Fig, panels C-D, from the Allen CCFv3 annotation volume.
+atlas = [
+    "brainglobe-atlasapi",
+    "pillow",
+]
+all = [
+    "brainglobe-atlasapi",
+    "pillow",
+    "pynwb",
+    "neuroconv",
+    "spikeinterface",
+    "probeinterface",
+    "python-dateutil",
+    "pynapple",
+    "elephant",
+    "neurochat",
+    "tensorpac",
+    "scikit-posthocs",
+    "joblib",
+    "tqdm",
+    "openpyxl",
+    "tabulate",
+    "PyPDF2",
+]
+dev = ["pytest", "ruff"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cr_ca1_analysis*", "cr_ca1_figures*"]
+
+[tool.setuptools.package-data]
+cr_ca1_analysis = ["data/*.prb"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+# Real errors only (syntax errors, undefined names); the scientific code is not restyled.
+select = ["E9", "F63", "F7", "F82", "F821"]

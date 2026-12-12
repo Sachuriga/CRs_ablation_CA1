@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local configuration of the data locations
+paths.json
+
+# Data and output are never tracked
+/data/
+/output/
+*.nwb
+*.pkl
+*.npy
+*.npz
+*.mat
+*.h5
+*.hdf5
+*.dat
+*.bin
+
+# Rendered figures
+*.png
+*.pdf
+*.gif
+*.svg
+*.eps
+
+# OS files
+.DS_Store
+Thumbs.db

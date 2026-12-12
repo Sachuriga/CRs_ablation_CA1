@@ -1,0 +1,6 @@
+{
+  "data_root": "path/to/data",
+  "project_dir": "path/to/data/CR_CA1_paper",
+  "output_dir": "path/to/output",
+  "temp_dir": "path/to/output/temp"
+}

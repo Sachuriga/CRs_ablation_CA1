@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+type: software
+authors:
+  - given-names: "Sachuriga"
+    orcid: "https://orcid.org/0000-0002-9776-4255"
+title: "CRs_ablation_CA1: analysis and figure code for the paper on the ablation of Cajal-Retzius cells and hippocampal CA1"
+version: "0.1.0"
+license: MIT
