@@ -175,8 +175,8 @@ python -m cr_ca1_analysis.pipeline --from 5 --to 5 --shuffles 1000 --sessions NA
   `functional_properties_with_python_measurements.pkl` and its `_with_stability`, `_pycirc` and
   `_pycirc_infield` tables, `lfp_with_gamma_event_coupling.pkl` and `speed_analysis_results.pkl`;
   the rate-map images of Fig 4 in the output folder.
-- Options. The pipeline runs the session A recordings. The LFP of the NWB files (`lfp_raw`,
-  1000 Hz) is resampled to the 1250 Hz of the analysis. Channels listed in
+- Options. The pipeline runs the session A recordings. The LFP of the NWB files (`lfp_raw`) is
+  analysed at 1250 Hz. Channels listed in
   `<name of the NWB file>_bad_channels.npy` next to an NWB file are left out of stages 2 and 9.
   `--seed` fixes the shuffles of stages 5 and 6.
 
