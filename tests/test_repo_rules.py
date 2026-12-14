@@ -417,6 +417,24 @@ def test_command_line_lists_and_runs_steps(capsys, monkeypatch):
     assert called == [["a"]]
 
 
+def test_pipeline_runs_without_a_step_name_and_lists_its_stages(capsys, monkeypatch):
+    """`python -m cr_ca1_analysis.pipeline --list` needs no step name and no data."""
+    import sys
+
+    import cr_ca1_analysis
+    from cr_ca1_analysis import pipeline
+
+    assert pipeline.DEFAULT_STEP in pipeline.STEPS
+    monkeypatch.setattr(sys, "argv", ["x"])
+    assert cr_ca1_analysis.command_line("pipeline", ["--list"]) == 0
+    out = capsys.readouterr().out
+    numbers = [number for number, _, _, _ in pipeline.STAGES]
+    assert numbers == list(range(1, len(numbers) + 1))
+    for number, name, reads, writes in pipeline.STAGES:
+        assert f"{number:2d}  {name}" in out and reads in out and writes in out
+        assert callable(getattr(pipeline, f"stage_{name}")), f"stage {name} has no function"
+
+
 # In the README a module is written `cr_ca1_figures.fig3` and a step `cr_ca1_analysis.lfp lfp`:
 # what follows "python -m".
 MODULE_NAME = re.compile(r"`(cr_ca1_(?:figures|analysis)\.\w+)(?: (\w+))?`")

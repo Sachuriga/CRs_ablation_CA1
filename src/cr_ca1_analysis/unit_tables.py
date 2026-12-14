@@ -130,6 +130,134 @@ def unit_location_ch(file_path:str=paths.probe_file(), x: float = 0.0, y: float 
     return channel_id
 
 
+# Animals of the study, by group, sex and experimenter of the surgery
+CONTROL_ANIMALS = ['65165', '65091', '63383', '66539', '65622']
+ABLATED_ANIMALS = ['65588', '63385', '66538', '66537', '66922']
+MALE_ANIMALS = ['65165', '63383', '66539', '63385', '65622']
+FEMALE_ANIMALS = ['65091', '65588', '66538', '66537', '66922']
+SURGERY_SACHURIGA = ['65165', '63383', '66539', '63385', '65091', '65588', '66538', '66537', '65283']
+SURGERY_INGVILD = ['66922', '65622']
+# Threshold of ``matlab_test_stat_si`` for a place cell, per session
+SPATIAL_INFORMATION_THRESHOLD = {"A": 1.6517, "B": 1.9060, "C": 1.6501}
+
+
+def label_units(unit_table, nwb_file):
+    """Unit table of one session: the units of the NWB file with the labels of the session.
+
+    The labelling of ``run_data_collections`` for one file. ``unit_table`` is
+    ``nwb.units.to_dataframe()`` and needs the columns ``x``, ``y``, ``isi_violations_ratio``,
+    ``l_ratio``, ``amplitude_median``, ``peak_to_valley``, ``firing_range``, ``matlab_speedScores``,
+    ``matlab_acg_tau_rise``, ``matlab_reject_h0``, ``matlab_test_stat_si`` and ``matlab_maxfsize``.
+    ``nwb_file`` is the file name, ``<animal>_<date>_<time>_<session>_phy_k_manual.nwb``.
+
+    Added columns: ``animal_id``, ``session_id`` (the file name), ``session``, ``genotype``,
+    ``experimenter``, ``sex``, ``ch`` (channel nearest to the unit, ``unit_location_ch``),
+    ``unit_quality`` (``good`` where ``isi_violations_ratio`` <= 0.2, ``l_ratio`` <= 0.05 and
+    ``amplitude_median`` <= -40, else ``bad``), and for the good units ``cell_type`` (by
+    ``peak_to_valley`` and ``matlab_acg_tau_rise``), ``functional_cell_type`` and the group numbers
+    ``cell_type_group_6_group`` and ``cell_type_group_2_group``. A good unit that falls in none of
+    the three cell types (a missing value) is labelled ``nah_error``.
+    """
+    animal_id = nwb_file[:5]
+    session_as = nwb_file.split('_phy')[0][-1]
+    spi = SPATIAL_INFORMATION_THRESHOLD[session_as]
+    sex = "M" if animal_id in MALE_ANIMALS else "F" if animal_id in FEMALE_ANIMALS else "Unknown"
+    if animal_id in CONTROL_ANIMALS:
+        plus = 0
+        genotype = "NDNF-flp-/- and Pde1c -/-"
+    elif animal_id in ABLATED_ANIMALS:
+        plus = 1
+        genotype = "NDNF-flp +/- and Pde1c +/-"
+    else:
+        raise ValueError(f"animal {animal_id} of {nwb_file} is in neither group")
+    if animal_id in SURGERY_SACHURIGA:
+        experimenter = "Sachuriga"
+    elif animal_id in SURGERY_INGVILD:
+        experimenter = "Ingvild Lynneberg Glærum"
+    else:
+        experimenter = "Unknown"
+
+    # Lists to store unit classifications
+    unit_quality = []
+    cell_type = []
+    functional_cell_type = []
+    cell_type_group = []
+    cell_type_group4 = []
+    sessionss=[]
+    ch=[]
+    # Create a copy of unit_table with additional columns
+    units_df = unit_table.copy()
+    units_df['animal_id'] = animal_id
+    units_df['session_id'] = nwb_file
+
+    id = [0, 2, 4]
+    unit_table = unit_table.reset_index(drop=True)
+    for i in range(len(unit_table.index)):
+        sessionss.append(session_as)
+        unit_x = unit_table['x'][i]
+        unit_y = unit_table['y'][i]
+        ch.append(unit_location_ch(file_path=paths.probe_file(),x=unit_x,y=unit_y))
+
+        if (unit_table['isi_violations_ratio'][i] <= 0.2 and 
+            unit_table['l_ratio'][i] <= 0.05 and 
+            unit_table['amplitude_median'][i] <= -40):
+            unit_quality.append("good")
+
+            # Classify cell type
+            if unit_table['peak_to_valley'][i] <= 0.000425:
+                cell_type.append("Narrow spike interneuron")
+                cell_type_group.append(id[1] + plus)
+                cell_type_group4.append(id[1] + plus)
+                if unit_table['matlab_speedScores'][i] >= 0.3:
+                    functional_cell_type.append("Speed cell")
+                else:
+                    functional_cell_type.append("normal_int")
+            elif unit_table['peak_to_valley'][i] > 0.000425 and unit_table['matlab_acg_tau_rise'][i] >= 6:
+                cell_type_group.append(id[2] + plus)
+                cell_type_group4.append(id[1] + plus)
+                cell_type.append("Wide Spike Interneurons")
+                if unit_table['matlab_speedScores'][i] >= 0.3:
+                    functional_cell_type.append("Speed cell")
+                else:
+                    functional_cell_type.append("normal_int")
+            elif unit_table['peak_to_valley'][i] > 0.000425 and unit_table['matlab_acg_tau_rise'][i] < 6:
+                cell_type_group.append(id[0] + plus)
+                cell_type_group4.append(id[0] + plus)
+                cell_type.append("Pyramidal cells")
+                if (unit_table['matlab_reject_h0'][i] == 1 and 
+                    unit_table['matlab_test_stat_si'][i] >= spi and 
+                    unit_table['matlab_maxfsize'][i] >= 20 and 
+                    unit_table['firing_range'][i] <= 10):
+                    functional_cell_type.append("Place cell")
+                else:
+                    functional_cell_type.append("normal_py")
+            else:
+                cell_type.append("nah_error")
+                cell_type_group.append("nah_error")
+                cell_type_group4.append("nah_error")
+                functional_cell_type.append("nah_error")
+        else:
+            cell_type_group.append("None")
+            cell_type_group4.append("None")
+            unit_quality.append("bad")
+            cell_type.append("None")
+            functional_cell_type.append("None")
+
+    # Add classification columns to units_df
+    units_df['unit_quality'] = unit_quality
+    units_df['cell_type'] = cell_type
+    units_df['functional_cell_type'] = functional_cell_type
+    units_df['genotype'] = genotype
+    units_df['experimenter'] = experimenter
+    units_df['sex'] = sex
+    units_df['cell_type_group_6_group'] = pd.Series(cell_type_group, index=units_df.index, dtype=object)
+    units_df['cell_type_group_2_group'] = pd.Series(cell_type_group4, index=units_df.index, dtype=object)
+    units_df['session'] = sessionss
+    units_df['ch'] = ch
+    return units_df
+
+
+
 # ================================================================================================
 # data_collections
 # ================================================================================================
@@ -269,22 +397,21 @@ def run_data_collections():
             total_units = len(unit_table.index)
             summary_data[animal_id]["Total Units"] += total_units
 
-            # Lists to store unit classifications
-            unit_quality = []
-            cell_type = []
-            functional_cell_type = []
-            cell_type_group = []
-            cell_type_group4 = []
-            sessionss=[]
-            lfp_unit=[]
-            ch=[]
-            # Create a copy of unit_table with additional columns
-            units_df = unit_table.copy()
-            units_df['animal_id'] = animal_id
-            units_df['session_id'] = nwb_file
-
-            id = [0, 2, 4]
             # Classify each unit
+            units_df = label_units(unit_table, nwb_file)
+            unit_quality = list(units_df['unit_quality'])
+            cell_type = list(units_df['cell_type'])
+            functional_cell_type = list(units_df['functional_cell_type'])
+            genotype = units_df['genotype'].iloc[0] if genotype is None else genotype
+            experimenter = units_df['experimenter'].iloc[0] if experimenter is None else experimenter
+            units_df['genotype'] = genotype
+            units_df['experimenter'] = experimenter
+            summary_data[animal_id]["Good Units"] += unit_quality.count("good")
+            summary_data[animal_id]["Narrow Spike Interneurons"] += cell_type.count("Narrow spike interneuron")
+            summary_data[animal_id]["Wide Spike Interneurons"] += cell_type.count("Wide Spike Interneurons")
+            summary_data[animal_id]["Pyramidal Cells"] += cell_type.count("Pyramidal cells")
+            summary_data[animal_id]["Speed Cells"] += functional_cell_type.count("Speed cell")
+            summary_data[animal_id]["Place Cells"] += functional_cell_type.count("Place cell")
 
             scaler = MinMaxScaler(feature_range=(0, 1))
             time = nwb.processing['Behavioral data']['Mid_brain_cords']['Mid_brain_cords'].timestamps[:]
@@ -296,78 +423,6 @@ def run_data_collections():
             ))
             lfp = nwb.processing['lfp_raw']['LFP']['lfp_raw'].data[:]
             lfp_times = nwb.processing['Behavioral data']['Head(snout2neck)_Direction']['lfp_times'].data[:]
-
-
-            for i in range(len(unit_table.index)):
-                sessionss.append(session_as)
-                unit_x = nwb.units[i]['x'].values[0]
-                unit_y = nwb.units[i]['y'].values[0]
-                ch.append(unit_location_ch(file_path=paths.probe_file(),x=unit_x,y=unit_y))
-
-                if (unit_table['isi_violations_ratio'][i] <= 0.2 and 
-                    unit_table['l_ratio'][i] <= 0.05 and 
-                    unit_table['amplitude_median'][i] <= -40):
-                    unit_quality.append("good")
-                    summary_data[animal_id]["Good Units"] += 1
-
-                    # Classify cell type
-                    if unit_table['peak_to_valley'][i] <= 0.000425:
-                        cell_type.append("Narrow spike interneuron")
-                        cell_type_group.append(id[1] + plus)
-                        cell_type_group4.append(id[1] + plus)
-                        summary_data[animal_id]["Narrow Spike Interneurons"] += 1
-                        if unit_table['matlab_speedScores'][i] >= 0.3:
-                            functional_cell_type.append("Speed cell")
-                            summary_data[animal_id]["Speed Cells"] += 1
-                        else:
-                            functional_cell_type.append("normal_int")
-                    elif unit_table['peak_to_valley'][i] > 0.000425 and unit_table['matlab_acg_tau_rise'][i] >= 6:
-                        cell_type_group.append(id[2] + plus)
-                        cell_type_group4.append(id[1] + plus)
-                        cell_type.append("Wide Spike Interneurons")
-                        summary_data[animal_id]["Wide Spike Interneurons"] += 1
-                        if unit_table['matlab_speedScores'][i] >= 0.3:
-                            functional_cell_type.append("Speed cell")
-                            summary_data[animal_id]["Speed Cells"] += 1
-                        else:
-                            functional_cell_type.append("normal_int")
-                    elif unit_table['peak_to_valley'][i] > 0.000425 and unit_table['matlab_acg_tau_rise'][i] < 6:
-                        cell_type_group.append(id[0] + plus)
-                        cell_type_group4.append(id[0] + plus)
-                        cell_type.append("Pyramidal cells")
-                        summary_data[animal_id]["Pyramidal Cells"] += 1
-                        if (unit_table['matlab_reject_h0'][i] == 1 and 
-                            unit_table['matlab_test_stat_si'][i] >= spi and 
-                            unit_table['matlab_maxfsize'][i] >= 20 and 
-                            unit_table['firing_range'][i] <= 10):
-                            functional_cell_type.append("Place cell")
-                            summary_data[animal_id]["Place Cells"] += 1
-                        else:
-                            functional_cell_type.append("normal_py")
-                    else:
-                        cell_type.append("nah_error")
-                        cell_type_group.append("nah_error")
-                        cell_type_group4.append("nah_error")
-                        functional_cell_type.append("nah_error")
-                        unit_quality.append("nah_error")
-                else:
-                    cell_type_group.append("None")
-                    cell_type_group4.append("None")
-                    unit_quality.append("bad")
-                    cell_type.append("None")
-                    functional_cell_type.append("None")
-
-            # Add classification columns to units_df
-            units_df['unit_quality'] = unit_quality
-            units_df['cell_type'] = cell_type
-            units_df['functional_cell_type'] = functional_cell_type
-            units_df['genotype'] = genotype
-            units_df['experimenter'] = experimenter
-            units_df['sex'] = sex
-            units_df['cell_type_group_6_group'] = cell_type_group
-            units_df['cell_type_group_2_group'] = cell_type_group4
-            units_df['session'] = sessionss
-            units_df['ch'] = ch
             # Add file data for files_df
             file_data=[]
             file_data.append({

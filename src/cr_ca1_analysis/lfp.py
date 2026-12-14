@@ -2,6 +2,7 @@
 
 Parts of this module, in this order:
 
+    lfp functions                         functions
     lfp                                   step lfp
     gamma_bands_session_a                 step gamma_bands_session_a
     gamma_table_session_a                 step gamma_table_session_a
@@ -12,6 +13,373 @@ A step is run with ``python -m cr_ca1_analysis.lfp <step>``; without a step the 
 Importing the module runs nothing.
 """
 from cr_ca1_analysis import paths
+
+
+# ================================================================================================
+# lfp functions
+# ================================================================================================
+import numpy as np
+import pandas as pd
+from scipy import signal
+from scipy.signal import butter, filtfilt, hilbert
+from scipy.fft import fft, fftfreq
+
+
+def lfp_of_session(unit_table, eeg_raw, lfp_times, forward_ep, bad_channels=(), file=None,
+                   pyramidal_column='cell_type'):
+    """LFP of the pyramidal-layer and of the stratum-radiatum channel of each shank of one session.
+
+    The body of the file loop of ``run_lfp``. The pyramidal-layer channel of a shank is the
+    ``ripple_ch_3std`` of its units labelled ``pyramidal`` in ``pyramidal_column``; the
+    stratum-radiatum channel is the fourth channel below it on the shank. Channels in
+    ``bad_channels`` are left out. Each LFP is restricted to the time of the tracking and
+    band-passed 1-400 Hz (Butterworth, order 4, forward and backward).
+
+    Parameters
+    ----------
+    unit_table : per-session unit table with ``ripple_ch_3std``, ``animal_id``, ``session_id`` and
+        ``matlab_day``
+    eeg_raw : array (samples, channels), 1250 Hz
+    lfp_times : array (samples,), seconds
+    forward_ep : pynapple ``TsdFrame`` of the position with the columns ``x`` and ``y``
+    file : name stored in the column ``file_path``
+
+    Returns a DataFrame with one row (``animal_id``, ``session_id``, ``matlab_day``, ``lfp_py``,
+    ``lfp_sr``, ``lfp_py_time``, ``lfp_sr_time``, ``smoothed_speed``, ``time_stemp``,
+    ``file_path``; the LFPs are lists of pynapple ``Tsd``, one per shank), or ``None`` when the
+    session has no pyramidal cell or no valid channel in one of the two layers.
+    """
+    import pynapple as nap
+    from cr_ca1_analysis.layers import probe_table
+    from cr_ca1_analysis.spatial import pos2speed, load_speed_fromNWB
+
+    probe_df = probe_table()
+
+    # Grouping function
+    def group_channels_by_group(df, channels):
+        grouped = {}
+        for channel in channels:
+            group = df[df['channel_id'] == channel]['group_id'].values[0]
+            if group not in grouped:
+                grouped[group] = []
+            grouped[group].append(channel)
+        return grouped
+
+    # Find the middle channel_id of each group
+    def find_middle_channel_per_group(df, grouped_channels):
+        middle_channels = {}
+        for group, channels in grouped_channels.items():
+            group_df = df[df['channel_id'].isin(channels)]
+            sorted_df = group_df.sort_values('y', ascending=False).reset_index(drop=True)
+            middle_idx = len(sorted_df) // 2
+            middle_channel = sorted_df.iloc[middle_idx]['channel_id']
+            middle_channels[group] = middle_channel
+        return middle_channels
+
+    # Find the 4th channel below the middle channel of each group
+    def find_lower_four_channel_per_group(df, grouped_channels, middle_channels):
+        lower_four_dict = {}
+        for group, middle_channel in middle_channels.items():
+            group_df = probe_df[probe_df['group_id'] == group][['channel_id', 'y']]
+            sorted_group = group_df.sort_values('y', ascending=False).reset_index(drop=True)
+            start_idx = sorted_group[sorted_group['channel_id'] == middle_channel].index[0]
+            target_idx = start_idx + 4
+            if target_idx < len(sorted_group):
+                lower_four_dict[group] = sorted_group.iloc[target_idx]['channel_id']
+            else:
+                lower_four_dict[group] = np.nan
+        return lower_four_dict
+
+    pyramidal_df = unit_table[unit_table[pyramidal_column]=="pyramidal"]
+
+    # Check if pyramidal_df is empty
+    if pyramidal_df.empty:
+        print(f"No pyramidal cells found in {file}")
+        return None
+
+    channel_list = pyramidal_df['ripple_ch_3std'].values
+
+    # Channel grouping and calculations
+    grouped_channels = group_channels_by_group(probe_df, channel_list)
+    middle_channels = find_middle_channel_per_group(probe_df, grouped_channels)
+    lower_four_dict = find_lower_four_channel_per_group(probe_df, grouped_channels, middle_channels)
+
+    # Print results
+    print(f"\nProcessing file: {file}")
+    print("Grouped channels:", grouped_channels)
+    print("Middle channel per group:", middle_channels)
+    print("Lower four dict (by group):", lower_four_dict)
+
+    # Channel selection
+    chs_py = np.int64(list(middle_channels.values()))
+    chs_sr = np.int64([num for num in lower_four_dict.values() if not np.isnan(num)])
+
+    chs_py = [x for x in chs_py if x not in bad_channels]
+    chs_sr = [x for x in chs_sr if x not in bad_channels]
+
+    if not chs_py:
+        return None
+    if not chs_sr:
+        return None
+    animal_id = pyramidal_df['animal_id'].iloc[0]
+    session_id = pyramidal_df['session_id'].iloc[0]
+    day = pyramidal_df['matlab_day'].iloc[0]
+
+    if  forward_ep.index.values[-1] >lfp_times[-1]:
+        forward_ep = forward_ep[forward_ep.index.values<lfp_times[-1],:]
+
+    RUN_interval = nap.IntervalSet(forward_ep.start, forward_ep.end)
+
+    # Position and speed processing
+    pos_cord = load_speed_fromNWB(forward_ep)
+    raw_pos, combined_array, mask, speeds, smoothed_speed, filtered_speed = pos2speed(
+        pos_cord[:,0], pos_cord[:,1], pos_cord[:,2],
+        filter_speed=True, min_speed=0.05
+    )
+    time_stemp = pos_cord[:,0]
+
+    def band_passed(ch_num):
+        # one channel restricted to the tracking, band-passed 1-400 Hz
+        eeg_example = nap.Tsd(t=lfp_times, d=eeg_raw[:, ch_num], time_units='s').restrict(RUN_interval)
+        fs = 1250
+        t = eeg_example.t
+        lfp_data = eeg_example.d
+
+        # Bandpass filter
+        lowcut = 1
+        highcut = 400
+        nyquist = fs / 2
+        order = 4
+        b, a = signal.butter(order, [lowcut / nyquist, highcut / nyquist], btype='band')
+        bandpassed_data = signal.filtfilt(b, a, lfp_data)
+        return t, nap.Tsd(t=t, d=bandpassed_data)
+
+    # Initialize lists for this iteration
+    lfp_py = []
+    lfp_sr = []
+    lfp_py_time = []
+    lfp_sr_time = []
+
+    # Process pyramidal channels
+    if any(chs_py):
+        for ch_num in chs_py:
+            t, eeg_example = band_passed(ch_num)
+            lfp_py_time.append(t)
+            lfp_py.append(eeg_example)
+
+    # Process SR channels
+    if any(chs_sr):
+        for ch_num in chs_sr:
+            t, eeg_example = band_passed(ch_num)
+            lfp_sr_time.append(t)
+            lfp_sr.append(eeg_example)
+
+    # Create DataFrame for this iteration
+    iteration_df = pd.DataFrame({
+        'animal_id': [animal_id],
+        'session_id': [session_id],
+        'matlab_day': [day],
+        'lfp_py': [lfp_py],
+        'lfp_sr': [lfp_sr],
+        'lfp_py_time': [lfp_py_time],
+        'lfp_sr_time': [lfp_sr_time],
+        'smoothed_speed': [smoothed_speed],
+        'time_stemp': [time_stemp],
+        'file_path': [file]  # Adding source file info
+    })
+    return iteration_df
+
+
+def butter_bandpass_butter(lowcut, highcut, fs, order=4):
+    """Creates a Butterworth bandpass filter."""
+    nyquist = 0.5 * fs
+    low = lowcut / nyquist
+    high = highcut / nyquist
+    b, a = butter(order, [low, high], btype='band')
+    return b, a
+
+def gamma_event(signal_data, time_input, gamma_band, fs=1250):
+    """
+    Calculates gamma event rate and theta-gamma phase-amplitude coupling.
+
+    Parameters:
+    - signal_data: 1D numpy array of LFP data
+    - time_input: 1D numpy array of time points in seconds
+    - gamma_band: tuple of (low_freq, high_freq) for the gamma band of interest
+    - fs: Sampling frequency in Hz (default 1250)
+
+    Returns:
+    - gamma_event_rate: number of events per second
+    - coupling_strength: Mean Resultant Vector Length (MRVL)
+    """
+
+    # Step 1 & 2: Compute time-varying power in the specified gamma band
+    window_size_samples = int(0.1 * fs)  # 100 ms window
+    step_size_samples = int(0.01 * fs)   # 10 ms step
+
+    power_values = []
+    window_centers_samples = [] # Keep track of samples to avoid rounding errors
+
+    for start in range(0, len(signal_data) - window_size_samples, step_size_samples):
+        window = signal_data[start:start + window_size_samples]
+        f = fftfreq(window_size_samples, 1/fs)
+        psd = np.abs(fft(window))**2
+
+        # Isolate power in the specific gamma band
+        idx = np.logical_and(f >= gamma_band[0], f <= gamma_band[1])
+        avg_power = np.mean(psd[idx])
+
+        window_centers_samples.append(start + window_size_samples // 2)
+        power_values.append(avg_power)
+
+    power_values = np.array(power_values)
+    window_centers_samples = np.array(window_centers_samples)
+
+    # Step 3: Threshold power at 2 SD above mean
+    mean_power = np.mean(power_values)
+    std_power = np.std(power_values)
+    threshold = mean_power + 2 * std_power
+
+    # Get the sample indices where power exceeds the threshold
+    high_power_centers = window_centers_samples[power_values > threshold]
+
+    # Step 4: Filter signal in the specified gamma band
+    b_gamma, a_gamma = butter_bandpass_butter(gamma_band[0], gamma_band[1], fs)
+    gamma_filtered = filtfilt(b_gamma, a_gamma, signal_data)
+
+    # Step 5: Extract 160 ms windows around high-power points and find maxima
+    window_160ms_samples = int(0.160 * fs / 2)  # Half window (80ms) in samples
+    raw_maxima_indices = []
+
+    for center_idx in high_power_centers:
+        start = max(0, center_idx - window_160ms_samples)
+        end = min(len(signal_data), center_idx + window_160ms_samples)
+
+        segment = gamma_filtered[start:end]
+        if len(segment) > 0:
+            peak_idx = start + np.argmax(segment)
+            raw_maxima_indices.append(peak_idx)
+
+    # Step 6: Remove duplicates and enforce 100 ms separation using sample indices
+    raw_maxima_indices = np.unique(raw_maxima_indices)
+    min_separation_samples = int(0.100 * fs)  # 100 ms in samples
+
+    filtered_maxima_indices = []
+    for i, peak_idx in enumerate(raw_maxima_indices):
+        if i == 0 or (peak_idx - filtered_maxima_indices[-1]) >= min_separation_samples:
+            filtered_maxima_indices.append(peak_idx)
+
+    filtered_maxima_indices = np.array(filtered_maxima_indices)
+
+    # --- Theta-Gamma Coupling Analysis ---
+
+    # Step 7: Bandpass filter LFP in theta range (6-10 Hz)
+    b_theta, a_theta = butter_bandpass_butter(6, 10, fs)
+    theta_filtered = filtfilt(b_theta, a_theta, signal_data)
+
+    # Step 8: Compute theta phase using Hilbert transform
+    analytic_signal = hilbert(theta_filtered)
+    theta_phase_rad = np.angle(analytic_signal)  # Phases in radians (-pi to pi)
+
+    # Step 9: Extract theta phases exactly at the gamma maxima indices
+    # (This avoids the clunky time-matching search from before)
+    valid_indices = filtered_maxima_indices[filtered_maxima_indices < len(theta_phase_rad)]
+    gamma_phases_rad = theta_phase_rad[valid_indices]
+
+    # Step 10: Calculate resultant vector (Coupling Strength)
+    phase_vectors = np.exp(1j * gamma_phases_rad)
+    coupling_strength = np.abs(np.mean(phase_vectors)) 
+
+
+    total_gamma_events = len(valid_indices)
+
+
+    # Calculate gamma events per second
+    signal_duration = len(signal_data) / fs
+    gamma_event_rate = total_gamma_events / signal_duration
+
+    print(f"--- Results for Gamma Band {gamma_band} Hz ---")
+    print(f"Total gamma events: {total_gamma_events}")
+    print(f"Signal duration: {signal_duration:.2f} seconds")
+    print(f"Gamma event rate: {gamma_event_rate:.2f} events/second")
+    print(f"Strength of theta-gamma coupling (MRVL): {coupling_strength:.3f}\n")
+
+    return gamma_event_rate, coupling_strength
+
+
+def lfp_measures_of_session(row):
+    """Power spectra, gamma events and theta-gamma coupling of the LFPs of one session.
+
+    The body of the row loop of ``run_lfp``. ``row`` is a row of the table of ``lfp_of_session``.
+    For each LFP of ``lfp_sr`` and of ``lfp_py``: the mean power spectral density (pynapple,
+    1.5 s windows) during running (smoothed speed > 0.05) and during rest, each divided by its sum
+    over 1-400 Hz, and ``gamma_event`` of the LFP during running for the bands (20, 41) and
+    (39, 91) Hz.
+
+    Returns the row with ``lfp_<layer>_norm_run``, ``lfp_<layer>_norm_rest``,
+    ``slow_event_rate_<layer>``, ``slow_theta_gamma_coupling_<layer>``,
+    ``fast_event_rate_<layer>`` and ``fast_theta_gamma_coupling_<layer>`` for the layers ``sr`` and
+    ``py``, each a list with one entry per shank.
+    """
+    import pynapple as nap
+    from cr_ca1_analysis.spatial import find_run_indices
+
+    # 1. Calculate intervals ONCE per row
+    time_stemp = row['time_stemp']
+    smoothed_speed = row['smoothed_speed']
+    starts, stops = find_run_indices(smoothed_speed, threshold=0.05)
+
+    wake_ep = nap.IntervalSet(start=time_stemp[0], end=time_stemp[-1], time_units='s')
+    run_ep = nap.IntervalSet(start=time_stemp[starts], end=time_stemp[stops], time_units='s')
+    rest_ep = wake_ep.set_diff(run_ep)
+
+    # Helper function to avoid code duplication
+    def process_lfp_list(lfp_list, run_ep, rest_ep, wake_ep):
+        norm_run, norm_rest = [], []
+        s_rate, s_coupling, f_rate, f_coupling = [], [], [], []
+
+        for eeg_example in lfp_list:
+            # Power Spectral Density
+            # Note: We compute mean PSD directly for efficiency
+            p_run = nap.compute_mean_power_spectral_density(eeg_example, 1.5, fs=1250, ep=run_ep)
+            p_rest = nap.compute_mean_power_spectral_density(eeg_example, 1.5, fs=1250, ep=rest_ep)
+
+            # Normalize (1-400 Hz)
+            mask_run = (p_run.index >= 1) & (p_run.index <= 400)
+            norm_run.append(p_run.values / np.sum(p_run.values[mask_run]))
+
+            mask_rest = (p_rest.index >= 1) & (p_rest.index <= 400)
+            norm_rest.append(p_rest.values / np.sum(p_rest.values[mask_rest]))
+
+            # Gamma Events - IMPORTANT: Update signal/t for this specific electrode
+            sig_run = eeg_example.restrict(run_ep)
+            signal_vals = sig_run.values
+            t_vals = sig_run.index.values
+
+            sr, sttr = gamma_event(signal_vals, t_vals, (20, 41))
+            fr, ftr = gamma_event(signal_vals, t_vals, (39, 91))
+
+            s_rate.append(sr); s_coupling.append(sttr)
+            f_rate.append(fr); f_coupling.append(ftr)
+
+        return norm_run, norm_rest, s_rate, s_coupling, f_rate, f_coupling
+
+    # Process SR layer
+    if isinstance(row.get('lfp_sr'), (list, np.ndarray)):
+        res = process_lfp_list(row['lfp_sr'], run_ep, rest_ep, wake_ep)
+        row['lfp_sr_norm_run'], row['lfp_sr_norm_rest'], \
+        row['slow_event_rate_sr'], row['slow_theta_gamma_coupling_sr'], \
+        row['fast_event_rate_sr'], row['fast_theta_gamma_coupling_sr'] = res
+
+    # Process PY layer
+    if isinstance(row.get('lfp_py'), (list, np.ndarray)):
+        res = process_lfp_list(row['lfp_py'], run_ep, rest_ep, wake_ep)
+        row['lfp_py_norm_run'], row['lfp_py_norm_rest'], \
+        row['slow_event_rate_py'], row['slow_theta_gamma_coupling_py'], \
+        row['fast_event_rate_py'], row['fast_theta_gamma_coupling_py'] = res
+
+    return row
+
 
 
 # ================================================================================================
@@ -142,24 +510,6 @@ def run_lfp():
                 continue
 
             file_path_nwb = pyramidal_df['session_id'].iloc[0]
-            channel_list = pyramidal_df['ripple_ch_3std'].values
-
-            # Channel grouping and calculations
-            grouped_channels = group_channels_by_group(probe_df, channel_list)
-            middle_channels = find_middle_channel_per_group(probe_df, grouped_channels)
-            lower_four_dict = find_lower_four_channel_per_group(probe_df, grouped_channels, middle_channels)
-
-            # Print results
-            print(f"\nProcessing file: {file}")
-            print("Grouped channels:", grouped_channels)
-            print("Middle channel per group:", middle_channels)
-            print("Lower four dict (by group):", lower_four_dict)
-
-            # Channel selection
-            chs_py = np.int64(list(middle_channels.values()))
-            chs_sr = np.int64([num for num in lower_four_dict.values() if not np.isnan(num)])
-
-
             phy_file = unit_table['session_id'].iloc[0].split(".nwb")[0]
             animals_id = unit_table['session_id'].iloc[0].split("_")[0]
             try:
@@ -167,17 +517,8 @@ def run_lfp():
             except Exception as e:
                 bad_channels = []
 
-            chs_py = [x for x in chs_py if x not in bad_channels]
-            chs_sr = [x for x in chs_sr if x not in bad_channels]
-
-            if not chs_py:
-                continue
-            if not chs_sr:
-                continue
             os_fodler = unit_table['session_id'].iloc[0].split("_phy_k_manual.nwb")[0]
             animal_id = pyramidal_df['animal_id'].iloc[0]
-            session_id = pyramidal_df['session_id'].iloc[0]
-            day = pyramidal_df['matlab_day'].iloc[0]
             path = fr"{base_folder }/{animal_id}/{phy_file}/"
             raw_path = fr"{base_folder}/{animal_id}/{os_fodler}/"
             # Load NWB file
@@ -188,83 +529,9 @@ def run_lfp():
             # Extract data
             eeg_raw = np.load(rf"{phy_folder}/{animals_id}/{phy_file}/lfp_zscore.npy")
             lfp_times = np.load(rf"{phy_folder}/{animals_id}/{phy_file}/lfp_times.npy")
-            eeg = nap.TsdFrame(t=lfp_times, d=eeg_raw, time_units='s')
-
-            forward_ep = npdata['Mid_brain_cords']
-
-            if  forward_ep.index.values[-1] >lfp_times[-1]:
-                forward_ep = forward_ep[forward_ep.index.values<lfp_times[-1],:]
-
-            RUN_interval = nap.IntervalSet(forward_ep.start, forward_ep.end)
-
-            # Position and speed processing
-            pos_cord = load_speed_fromNWB(forward_ep)
-            raw_pos, combined_array, mask, speeds, smoothed_speed, filtered_speed = pos2speed(
-                pos_cord[:,0], pos_cord[:,1], pos_cord[:,2],
-                filter_speed=True, min_speed=0.05
-            )
-            time_stemp = pos_cord[:,0]
-
-            # Initialize lists for this iteration
-            lfp_py = []
-            lfp_sr = []
-            lfp_py_time = []
-            lfp_sr_time = []
-
-            # Get identifiers
-            # Process pyramidal channels
-            if any(chs_py):
-                for ch_num in chs_py:
-                    eeg_example = eeg.restrict(RUN_interval)[:, ch_num]
-                    fs = 1250
-                    t = eeg_example.t
-                    lfp_data = eeg_example.d
-
-                    # Bandpass filter
-                    lowcut = 1
-                    highcut = 400
-                    nyquist = fs / 2
-                    order = 4
-                    b, a = signal.butter(order, [lowcut / nyquist, highcut / nyquist], btype='band')
-                    bandpassed_data = signal.filtfilt(b, a, lfp_data)
-                    eeg_example = nap.Tsd(t=t, d=bandpassed_data)
-
-                    lfp_py_time.append(t)
-                    lfp_py.append(eeg_example)
-
-            # Process SR channels
-            if any(chs_sr):
-                for ch_num in chs_sr:
-                    eeg_example = eeg.restrict(RUN_interval)[:, ch_num]
-                    fs = 1250
-                    t = eeg_example.t
-                    lfp_data = eeg_example.d
-
-                    # Bandpass filter
-                    lowcut = 1
-                    highcut = 400
-                    nyquist = fs / 2
-                    order = 4
-                    b, a = signal.butter(order, [lowcut / nyquist, highcut / nyquist], btype='band')
-                    bandpassed_data = signal.filtfilt(b, a, lfp_data)
-                    eeg_example = nap.Tsd(t=t, d=bandpassed_data)
-
-                    lfp_sr_time.append(t)
-                    lfp_sr.append(eeg_example)
-
-            # Create DataFrame for this iteration
-            iteration_df = pd.DataFrame({
-                'animal_id': [animal_id],
-                'session_id': [session_id],
-                'matlab_day': [day],
-                'lfp_py': [lfp_py],
-                'lfp_sr': [lfp_sr],
-                'lfp_py_time': [lfp_py_time],
-                'lfp_sr_time': [lfp_sr_time],
-                'smoothed_speed': [smoothed_speed],
-                'time_stemp': [time_stemp],
-                'file_path': [file]  # Adding source file info
-            })
+            iteration_df = lfp_of_session(unit_table, eeg_raw, lfp_times, npdata['Mid_brain_cords'], bad_channels, file)
+            if iteration_df is None:
+                continue
 
             # Append to list of DataFrames
             all_dataframes.append(iteration_df)
@@ -286,121 +553,7 @@ def run_lfp():
     from scipy.signal import butter, filtfilt, hilbert
     from scipy.fft import fft, fftfreq
 
-    def butter_bandpass_butter(lowcut, highcut, fs, order=4):
-        """Creates a Butterworth bandpass filter."""
-        nyquist = 0.5 * fs
-        low = lowcut / nyquist
-        high = highcut / nyquist
-        b, a = butter(order, [low, high], btype='band')
-        return b, a
-
-    def gamma_event(signal_data, time_input, gamma_band, fs=1250):
-        """
-        Calculates gamma event rate and theta-gamma phase-amplitude coupling.
-
-        Parameters:
-        - signal_data: 1D numpy array of LFP data
-        - time_input: 1D numpy array of time points in seconds
-        - gamma_band: tuple of (low_freq, high_freq) for the gamma band of interest
-        - fs: Sampling frequency in Hz (default 1250)
-
-        Returns:
-        - gamma_event_rate: number of events per second
-        - coupling_strength: Mean Resultant Vector Length (MRVL)
-        """
-
-        # Step 1 & 2: Compute time-varying power in the specified gamma band
-        window_size_samples = int(0.1 * fs)  # 100 ms window
-        step_size_samples = int(0.01 * fs)   # 10 ms step
-
-        power_values = []
-        window_centers_samples = [] # Keep track of samples to avoid rounding errors
-
-        for start in range(0, len(signal_data) - window_size_samples, step_size_samples):
-            window = signal_data[start:start + window_size_samples]
-            f = fftfreq(window_size_samples, 1/fs)
-            psd = np.abs(fft(window))**2
-
-            # Isolate power in the specific gamma band
-            idx = np.logical_and(f >= gamma_band[0], f <= gamma_band[1])
-            avg_power = np.mean(psd[idx])
-
-            window_centers_samples.append(start + window_size_samples // 2)
-            power_values.append(avg_power)
-
-        power_values = np.array(power_values)
-        window_centers_samples = np.array(window_centers_samples)
-
-        # Step 3: Threshold power at 2 SD above mean
-        mean_power = np.mean(power_values)
-        std_power = np.std(power_values)
-        threshold = mean_power + 2 * std_power
-
-        # Get the sample indices where power exceeds the threshold
-        high_power_centers = window_centers_samples[power_values > threshold]
-
-        # Step 4: Filter signal in the specified gamma band
-        b_gamma, a_gamma = butter_bandpass_butter(gamma_band[0], gamma_band[1], fs)
-        gamma_filtered = filtfilt(b_gamma, a_gamma, signal_data)
-
-        # Step 5: Extract 160 ms windows around high-power points and find maxima
-        window_160ms_samples = int(0.160 * fs / 2)  # Half window (80ms) in samples
-        raw_maxima_indices = []
-
-        for center_idx in high_power_centers:
-            start = max(0, center_idx - window_160ms_samples)
-            end = min(len(signal_data), center_idx + window_160ms_samples)
-
-            segment = gamma_filtered[start:end]
-            if len(segment) > 0:
-                peak_idx = start + np.argmax(segment)
-                raw_maxima_indices.append(peak_idx)
-
-        # Step 6: Remove duplicates and enforce 100 ms separation using sample indices
-        raw_maxima_indices = np.unique(raw_maxima_indices)
-        min_separation_samples = int(0.100 * fs)  # 100 ms in samples
-
-        filtered_maxima_indices = []
-        for i, peak_idx in enumerate(raw_maxima_indices):
-            if i == 0 or (peak_idx - filtered_maxima_indices[-1]) >= min_separation_samples:
-                filtered_maxima_indices.append(peak_idx)
-
-        filtered_maxima_indices = np.array(filtered_maxima_indices)
-
-        # --- Theta-Gamma Coupling Analysis ---
-
-        # Step 7: Bandpass filter LFP in theta range (6-10 Hz)
-        b_theta, a_theta = butter_bandpass_butter(6, 10, fs)
-        theta_filtered = filtfilt(b_theta, a_theta, signal_data)
-
-        # Step 8: Compute theta phase using Hilbert transform
-        analytic_signal = hilbert(theta_filtered)
-        theta_phase_rad = np.angle(analytic_signal)  # Phases in radians (-pi to pi)
-
-        # Step 9: Extract theta phases exactly at the gamma maxima indices
-        # (This avoids the clunky time-matching search from before)
-        valid_indices = filtered_maxima_indices[filtered_maxima_indices < len(theta_phase_rad)]
-        gamma_phases_rad = theta_phase_rad[valid_indices]
-
-        # Step 10: Calculate resultant vector (Coupling Strength)
-        phase_vectors = np.exp(1j * gamma_phases_rad)
-        coupling_strength = np.abs(np.mean(phase_vectors)) 
-
-
-        total_gamma_events = len(valid_indices)
-
-
-        # Calculate gamma events per second
-        signal_duration = len(signal_data) / fs
-        gamma_event_rate = total_gamma_events / signal_duration
-
-        print(f"--- Results for Gamma Band {gamma_band} Hz ---")
-        print(f"Total gamma events: {total_gamma_events}")
-        print(f"Signal duration: {signal_duration:.2f} seconds")
-        print(f"Gamma event rate: {gamma_event_rate:.2f} events/second")
-        print(f"Strength of theta-gamma coupling (MRVL): {coupling_strength:.3f}\n")
-
-        return gamma_event_rate, coupling_strength
+    # butter_bandpass_butter and gamma_event are functions of this module
 
 
     # %% [5]
@@ -514,61 +667,7 @@ def run_lfp():
     all_temp_rows = []
 
     for index, row in final_df.iterrows():
-        # 1. Calculate intervals ONCE per row
-        time_stemp = row['time_stemp']
-        smoothed_speed = row['smoothed_speed']
-        starts, stops = find_run_indices(smoothed_speed, threshold=0.05)
-
-        wake_ep = nap.IntervalSet(start=time_stemp[0], end=time_stemp[-1], time_units='s')
-        run_ep = nap.IntervalSet(start=time_stemp[starts], end=time_stemp[stops], time_units='s')
-        rest_ep = wake_ep.set_diff(run_ep)
-
-        # Helper function to avoid code duplication
-        def process_lfp_list(lfp_list, run_ep, rest_ep, wake_ep):
-            norm_run, norm_rest = [], []
-            s_rate, s_coupling, f_rate, f_coupling = [], [], [], []
-
-            for eeg_example in lfp_list:
-                # Power Spectral Density
-                # Note: We compute mean PSD directly for efficiency
-                p_run = nap.compute_mean_power_spectral_density(eeg_example, 1.5, fs=1250, ep=run_ep)
-                p_rest = nap.compute_mean_power_spectral_density(eeg_example, 1.5, fs=1250, ep=rest_ep)
-
-                # Normalize (1-400 Hz)
-                mask_run = (p_run.index >= 1) & (p_run.index <= 400)
-                norm_run.append(p_run.values / np.sum(p_run.values[mask_run]))
-
-                mask_rest = (p_rest.index >= 1) & (p_rest.index <= 400)
-                norm_rest.append(p_rest.values / np.sum(p_rest.values[mask_rest]))
-
-                # Gamma Events - IMPORTANT: Update signal/t for this specific electrode
-                sig_run = eeg_example.restrict(run_ep)
-                signal_vals = sig_run.values
-                t_vals = sig_run.index.values
-
-                sr, sttr = gamma_event(signal_vals, t_vals, (20, 41))
-                fr, ftr = gamma_event(signal_vals, t_vals, (39, 91))
-
-                s_rate.append(sr); s_coupling.append(sttr)
-                f_rate.append(fr); f_coupling.append(ftr)
-
-            return norm_run, norm_rest, s_rate, s_coupling, f_rate, f_coupling
-
-        # Process SR layer
-        if isinstance(row.get('lfp_sr'), (list, np.ndarray)):
-            res = process_lfp_list(row['lfp_sr'], run_ep, rest_ep, wake_ep)
-            row['lfp_sr_norm_run'], row['lfp_sr_norm_rest'], \
-            row['slow_event_rate_sr'], row['slow_theta_gamma_coupling_sr'], \
-            row['fast_event_rate_sr'], row['fast_theta_gamma_coupling_sr'] = res
-
-        # Process PY layer
-        if isinstance(row.get('lfp_py'), (list, np.ndarray)):
-            res = process_lfp_list(row['lfp_py'], run_ep, rest_ep, wake_ep)
-            row['lfp_py_norm_run'], row['lfp_py_norm_rest'], \
-            row['slow_event_rate_py'], row['slow_theta_gamma_coupling_py'], \
-            row['fast_event_rate_py'], row['fast_theta_gamma_coupling_py'] = res
-
-        all_temp_rows.append(row.to_frame().T)
+        all_temp_rows.append(lfp_measures_of_session(row).to_frame().T)
 
     combined_temp_nwb = pd.concat(all_temp_rows, ignore_index=True)
     combined_temp_nwb.to_pickle(paths.project("tables/lfp_with_gamma_event_coupling.pkl"))

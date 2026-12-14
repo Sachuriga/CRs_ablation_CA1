@@ -19,6 +19,8 @@ src/cr_ca1_analysis/   from raw recordings to the numbers
     spike_gamma.py      phase locking of spikes to gamma
     behaviour.py        locomotion in the open field
     statistics.py       mixed-effects models, the rows of the statistics table, the cell counts
+    pipeline.py         steps 2-11 of the pipeline for every session A recording, from the NWB
+                        files to the tables
     data/               probe layout (ASSY-236-F.prb)
 src/cr_ca1_figures/    one module per figure
 tests/                 unit tests and the rules of this repository
@@ -40,8 +42,6 @@ pip install -e ".[dev]"     # pytest and ruff
 
 The extras are `nwb` (conversion to NWB, preprocessing, quality metrics), `analysis`, `atlas`
 (the outlines of S3 Fig, panels C-D) and `all`.
-`cr_ca1_analysis.layers ripple_detections_non_move` also imports `cnn` from the CNN-ripple source
-code, which is not on PyPI and must be put on the Python path separately.
 
 ## Data locations
 
@@ -64,23 +64,16 @@ analysis modules and below `project_dir` in the figure modules and a few analysi
 ## Figures and tables of the paper
 
 This repository covers the in vivo electrophysiology of the paper. The modules need the data to
-run. Run from this repository against the data: pipeline steps 12-16, all steps of
-`cr_ca1_analysis.statistics`, and the figure modules except `cr_ca1_figures.fig4`. `fig3`,
-`suppfig6`, the 30-48 and 60-120 Hz table of step 12 and the rows of S1 Table written by
-`sensitivity_stats_rows`, `spike_gamma_stats_rows` and `speed_coding_stats_rows` came out equal to
-the paper's files. In `suppfig3`, `suppfig4` and `suppfig5` the horizontal jitter of the points is
-not seeded, so the points differ from run to run. Pipeline steps 1-11 and `fig4` have not been run to
-their end in this repository; most of them need the NWB files. Tables are files below `project_dir/tables` unless
-another folder is given.
+run. Tables are files below `project_dir/tables` unless another folder is given.
 
 | In the paper | Module | Tables read | Written by |
 |---|---|---|---|
 | Fig 3, LFP in CA1 | `cr_ca1_figures.fig3`; its tests are those of `cr_ca1_analysis.lfp gamma_bands_session_a` | `lfp_with_gamma_event_coupling.pkl`; `lfp_sessionA_schomburg_30_48__60_120.pkl`; `fig3_grand_avg_sessionA.npz` in the output folder | `cr_ca1_analysis.lfp lfp`; `cr_ca1_analysis.lfp gamma_bands_session_a`, then `cr_ca1_analysis.lfp gamma_table_session_a`; `cr_ca1_analysis.lfp theta_cycle_grand_average`, then `cr_ca1_analysis.lfp sr_gamma_on_py_theta` |
-| Fig 4, deep and superficial CA1 pyramidal cells | `cr_ca1_figures.fig4` | `functional_properties_with_python_measurements_pycirc.pkl`; the per-session unit tables `file_with_table/ripple_ch/*_units_table_withDLC.pkl`; the NWB files; the rate-map images `Results/rate map histogram/.../*.png` in the output folder, written by `cr_ca1_analysis.cell_types functional_cell_types` | `cr_ca1_analysis.place_fields phase_precession_bandpass_extended` and `cr_ca1_analysis.place_fields visualize_precession`; `cr_ca1_analysis.layers ripple_detections_non_move`, `cr_ca1_analysis.layers deep_superficial` and `cr_ca1_analysis.cell_types functional_cell_types`; `cr_ca1_analysis.nwb_conversion main_create_nwb` |
+| Fig 4, deep and superficial CA1 pyramidal cells | `cr_ca1_figures.fig4` | `functional_properties_with_python_measurements_pycirc.pkl`; the per-session unit tables `file_with_table/ripple_ch/*_units_table_withDLC.pkl`; the rate-map images `Results/rate map histogram/.../*.png` in the output folder, written by `cr_ca1_analysis.cell_types functional_cell_types` | `cr_ca1_analysis.place_fields phase_precession_bandpass_extended` and `cr_ca1_analysis.place_fields visualize_precession`; `cr_ca1_analysis.layers ripple_detections_non_move`, `cr_ca1_analysis.layers deep_superficial` and `cr_ca1_analysis.cell_types functional_cell_types`; `cr_ca1_analysis.nwb_conversion main_create_nwb` |
 | S3 Fig, panels E-N, open-field locomotion | `cr_ca1_figures.suppfig3` | `speed_analysis_results.pkl` | `cr_ca1_analysis.behaviour locomotion`, which writes it to `data_root/nwb/test4neo/test` |
 | S3 Fig, panels C-D, probe targeting and units per shank | `cr_ca1_figures.suppfig3_cd`, after `cr_ca1_figures.suppfig3_outlines` | `4depth.pkl`; `ccf_outlines.npz` in the output folder | `cr_ca1_analysis.layers deep_superficial`; `cr_ca1_figures.suppfig3_outlines`, which traces the outlines from the annotation volume of the Allen CCFv3 through `brainglobe-atlasapi` |
 | S4 Fig, unit quality and cell types | `cr_ca1_figures.suppfig4` | `functional_properties_with_python_measurements_with_stability.pkl` | `cr_ca1_analysis.spatial functional_place_cells` |
-| S5 Fig, panels A-K, in-field and out-of-field firing | `cr_ca1_figures.suppfig5` | `functional_properties_with_python_measurements_pycirc_infield.pkl` | `cr_ca1_analysis.place_fields compute_infield_outfield` |
+| S5 Fig, panels A-K, in-field and out-of-field firing | `cr_ca1_figures.suppfig5` | `functional_properties_with_python_measurements_pycirc_infield.pkl`; for the example cells of panels D-G the NWB files `63383_2024-07-25_12-57-40_A_phy_k_manual.nwb` and `63385_2024-07-30_14-48-28_A_phy_k_manual.nwb` in `data_root/nwb` (without them these panels say "NWB files not found") | `cr_ca1_analysis.place_fields compute_infield_outfield` |
 | S5 Fig, panels L-S, spike-gamma phase locking | `cr_ca1_figures.suppfig5_ls` | `deep_sup_spike_gamma_locking.csv` and `spike_gamma_examples_cache.pkl`, both in the output folder | `cr_ca1_analysis.spike_gamma spike_gamma_locking`; `cr_ca1_analysis.spike_gamma spike_gamma_examples` |
 | S6 Fig, interneuron specificity | `cr_ca1_figures.suppfig6`, which writes `suppfig6_interneuron_speed_coding`; its tests are those of `cr_ca1_analysis.statistics speed_coding_stats_rows` | `functional_properties_with_python_measurements.pkl`, through `cr_ca1_analysis.statistics speed_coding_stats` | `cr_ca1_analysis.cell_types functional_cell_types`; the speed columns by `cr_ca1_analysis.cell_types speed_scores` |
 | S1 Table, statistics | `cr_ca1_analysis.statistics generate_stats_tables`, with `cr_ca1_analysis.statistics mixed_effects_stats` and `cr_ca1_analysis.statistics speed_coding_stats` | `functional_properties_with_python_measurements_pycirc_infield.pkl`; `functional_properties_with_python_measurements.pkl`; `lfp_with_gamma_event_coupling.pkl` | `cr_ca1_analysis.place_fields compute_infield_outfield`; `cr_ca1_analysis.cell_types functional_cell_types` and `cr_ca1_analysis.cell_types speed_scores`; `cr_ca1_analysis.lfp lfp` |
@@ -160,11 +153,37 @@ steps before it write.
 16. `cr_ca1_analysis.statistics lfp_band_decomposition`: the measures of Fig 3 for other bands and
     with the recording or the animal as unit; writes `fig3_band_decomposition.json` to the output
     folder (reads `deep_sup_spike_gamma_locking.csv` of step 14).
+17. `cr_ca1_analysis.pipeline pipeline`: steps 2 to 11 in one run, for the session A recordings of
+    one folder, from the NWB files to the tables (see below).
 
-`cr_ca1_figures.suppfig5` writes panels A-K of S5 Fig as `suppfig5_in_out_field.pdf`, and
-`cr_ca1_figures.suppfig5_ls` panels L-S as `suppfig5_ls`. For each of `suppfig5_in_out_field.pdf`,
-`.svg` and `.png` that is in the output folder, `suppfig5_ls` also writes the two parts joined, as
-`suppfig5_full` in that format; no module here writes the `.svg` and the `.png` of panels A-K.
+The step `cr_ca1_analysis.pipeline pipeline` needs no step name on the command line and no file
+moved by hand:
+
+```bash
+python -m cr_ca1_analysis.pipeline --list                      # the stages, what each reads and writes
+python -m cr_ca1_analysis.pipeline --nwb-dir DIR               # all stages, every *_A_phy_k_manual.nwb of DIR
+python -m cr_ca1_analysis.pipeline --from 5 --to 5 --shuffles 1000 --sessions NAME.nwb
+```
+
+- Input: the NWB files (default folder `data_root/nwb`), opened read-only, with the units (spike
+  times, unit locations, quality and waveform metrics), the tracking (`XY_mid_brain`,
+  `Mid_brain_cords`) and the LFP (`lfp_raw`, `lfp_times`). The `matlab_*` unit columns of step 2
+  are needed as well; where an NWB file does not hold them, they are read from the CSV file of the
+  same name next to it (`<name>.nwb` and `<name>.csv`, one row per unit in the order of the units).
+- Output: the per-session unit tables below `project_dir/file_with_table` and
+  `project_dir/file_with_table/ripple_ch`, and below `project_dir/tables` `4depth.pkl`,
+  `functional_properties_with_python_measurements.pkl` and its `_with_stability`, `_pycirc` and
+  `_pycirc_infield` tables, `lfp_with_gamma_event_coupling.pkl` and `speed_analysis_results.pkl`;
+  the rate-map images of Fig 4 in the output folder.
+- Options. The pipeline runs the session A recordings. The LFP of the NWB files (`lfp_raw`,
+  1000 Hz) is resampled to the 1250 Hz of the analysis. Channels listed in
+  `<name of the NWB file>_bad_channels.npy` next to an NWB file are left out of stages 2 and 9.
+  `--seed` fixes the shuffles of stages 5 and 6.
+
+`cr_ca1_figures.suppfig5` writes panels A-K of S5 Fig as `suppfig5_in_out_field.pdf`, `.svg` and
+`.png`, and `cr_ca1_figures.suppfig5_ls` panels L-S as `suppfig5_ls`. For each of the three files
+of panels A-K that is in the output folder, `suppfig5_ls` also writes the two parts joined, as
+`suppfig5_full` in that format.
 
 Some locations differ between the step that writes and the step that reads, so files have to be
 moved by hand: the NWB files are written to `data_root/nwb` and read from `data_root/nwb/test4neo`
@@ -180,26 +199,6 @@ and from `data_root/nwb` in `compute_infield_outfield`);
   electrophysiology.
 - Panels A-B of S3 Fig (histology).
 - The S1 Table file itself: the modules write the rows as CSV files and do not assemble the table.
-
-## Known limits
-The steps were converted from notebooks with the order of the cells kept. Where a notebook used
-a name before the cell that defines it, the line is marked `# noqa: F821` and raises `NameError`
-when it is reached:
-
-| Step | Line of the module | Name | Effect |
-|---|---|---|---|
-| `cr_ca1_analysis.layers ripple_detections_non_move` | 157-159 | `process_swr_analysis` (defined at line 442) | inside a `try`; the error is caught and the unit table of line 178 is not written |
-| `cr_ca1_analysis.layers ripple_detections_non_move` | 309-311 | `process_swr_analysis` | the step stops |
-| `cr_ca1_analysis.spatial functional_place_cells` | 2413, 2432, 2549, 2575 | `coherence` (defined at line 2591), `shuffule_spi_test` (line 2650) | the step stops at line 2413, before it writes its table |
-| `cr_ca1_analysis.nwb_conversion Get_positions` | 523 | `path`, `UD` | only this step fails; the functions that the conversion uses are not affected |
-| `cr_ca1_analysis.spatial` (a function, no step) | 2186 | `normalize` (never imported) | `plot_head_direction_rate` fails when called with `normalization=True` |
-
-`cr_ca1_analysis.layers deep_superficial`, run on the unit tables of the paper, rewrites the
-per-session tables and then stops at line 598 with an `IndexError`, before it writes `4depth.pkl`.
-
-`pycircstat`, which `cr_ca1_analysis.place_fields` imports, could not be imported under
-Python 3.13 (it needs the `nose` package); the unit test of the phase-precession functions is
-skipped there.
 
 ## Checks
 

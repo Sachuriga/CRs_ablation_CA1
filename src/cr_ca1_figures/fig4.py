@@ -739,7 +739,7 @@ def main():
 
     # 2. Add to Auto-Legend
     p_str_bar = f"p = {p_value_deep:.4g}" if p_value_deep >= 0.0001 else "p < 0.0001"
-    bar_legend = (f"Proportion of Place vs Non-place cells (Deep): Pearson's Chi-square test, \chi^2 = {chi2_stat_deep:.3f}, {p_str_bar} "
+    bar_legend = (f"Proportion of Place vs Non-place cells (Deep): Pearson's Chi-square test, \\chi^2 = {chi2_stat_deep:.3f}, {p_str_bar} "
                   f"(CR;DTA- n = {len(control_df_deep)} cells, CR;DTA+ n = {len(exp_df_deep)} cells).")
     auto_legend_text.append(bar_legend)
 
@@ -827,7 +827,7 @@ def main():
 
     # 2. Add to Auto-Legend
     p_str_bar_sup = f"p = {p_value_superficial:.4g}" if p_value_superficial >= 0.0001 else "p < 0.0001"
-    bar_legend_sup = (f"Proportion of Place vs Non-place cells (Superficial): Pearson's Chi-square test, \chi^2 = {chi2_stat_sup:.3f}, {p_str_bar_sup} "
+    bar_legend_sup = (f"Proportion of Place vs Non-place cells (Superficial): Pearson's Chi-square test, \\chi^2 = {chi2_stat_sup:.3f}, {p_str_bar_sup} "
                       f"(CR;DTA- n = {len(control_df_superficial)} cells, CR;DTA+ n = {len(exp_df_superficial)} cells).")
     auto_legend_text.append(bar_legend_sup)
 

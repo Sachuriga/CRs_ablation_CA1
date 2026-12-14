@@ -2,6 +2,7 @@
 
 Parts of this module, in this order:
 
+    cell-type functions                   functions
     functional_cell_types                 step functional_cell_types
     speed_scores                          step speed_scores
 
@@ -9,6 +10,358 @@ A step is run with ``python -m cr_ca1_analysis.cell_types <step>``; without a st
 Importing the module runs nothing.
 """
 from cr_ca1_analysis import paths
+
+
+# ================================================================================================
+# cell-type functions
+# ================================================================================================
+import numpy as np
+import pandas as pd
+from scipy.optimize import curve_fit
+
+
+def calculate_burst_index(spike_times, bin_size=0.001, max_lag=0.1):
+    """
+    Calculate the burst index from spike times (in seconds) using the auto-correlogram.
+
+    Parameters:
+    spike_times : array-like
+        List or array of spike times in seconds.
+    bin_size : float, optional
+        Bin size for the auto-correlogram in seconds (default: 0.001 s = 1 ms).
+    max_lag : float, optional
+        Maximum lag for the auto-correlogram in seconds (default: 0.05 s = 50 ms).
+
+    Returns:
+    float
+        Burst index ranging from -1 to 1. Returns np.nan if insufficient data.
+    """
+    # Input validation
+    spike_times = np.array(spike_times, dtype=float)
+    if len(spike_times) < 2:
+        raise ValueError("At least two spike times are required.")
+    if max_lag <= 0 or bin_size <= 0:
+        raise ValueError("max_lag and bin_size must be positive.")
+
+    # Sort spike times for efficiency
+    spike_times = np.sort(spike_times)
+
+    # Compute pairwise differences efficiently
+    diffs = []
+    for i, t in enumerate(spike_times):
+        future_spikes = spike_times[i+1:]
+        valid_diffs = future_spikes - t
+        valid_diffs = valid_diffs[valid_diffs <= max_lag]
+        if len(valid_diffs) > 0:
+            diffs.extend(valid_diffs)
+
+    diffs = np.array(diffs)
+
+    # Create bins
+    bins = np.arange(-max_lag, max_lag + bin_size, bin_size)
+
+    # Compute histogram
+    hist, bin_edges = np.histogram(diffs, bins=bins)
+
+    autocorr = hist / (np.sum(hist))
+
+
+    # Calculate indices for baseline (40-50 ms = 0.04-0.05 s) and peak (0-10 ms = 0-0.01 s)
+    baseline_idx = np.where((bins[:-1] >= 0.05) & (bins[:-1] < 0.1))[0]
+    peak_idx = np.where((bins[:-1] >= 0) & (bins[:-1] <= 0.006))[0]
+
+    # Check if indices are valid
+    if len(baseline_idx) == 0 or len(peak_idx) == 0:
+        return np.nan
+
+    # Calculate baseline (mean value between 40 and 50 ms)
+    baseline = np.mean(autocorr[baseline_idx])
+
+    # Calculate peak (max value between 0 and 10 ms)
+    peak = np.max(autocorr[peak_idx]) if len(peak_idx) > 0 else 0
+
+    # Calculate burst amplitude
+    burst_amplitude = peak - baseline
+
+    # Normalize burst amplitude
+    if burst_amplitude > 0:
+        # Normalize to peak for positive amplitudes
+        burst_index = burst_amplitude / peak if peak != 0 else 0
+    else:
+        # Normalize to baseline for negative amplitudes
+        burst_index = burst_amplitude / baseline if baseline != 0 else 0
+
+    return hist, autocorr, burst_index
+
+def calculate_mean_firing_rate(spike_times):
+    """
+    Calculate mean firing rate (spikes per second) from a list of spike times in seconds.
+
+    Parameters:
+    - spike_times: List or array of spike times in seconds
+
+    Returns:
+    - firing_rate: Mean firing rate in Hz (spikes/second)
+    """
+    if len(spike_times) < 1:
+        return 0.0
+    total_spikes = len(spike_times)
+    time_span = max(spike_times) - min(spike_times) if total_spikes > 1 else 1.0  # Avoid division by zero
+    return total_spikes / time_span
+
+
+def acg_narrow(spike_times):
+    bin_size=0.0005
+    max_lag=0.05
+    spike_times = np.array(spike_times, dtype=float)
+    if len(spike_times) < 2:
+        raise ValueError("At least two spike times are required.")
+    if max_lag <= 0 or bin_size <= 0:
+        raise ValueError("max_lag and bin_size must be positive.")
+
+    # Sort spike times for efficiency
+    spike_times = np.sort(spike_times)
+
+    # Compute pairwise differences efficiently
+    diffs = []
+    for i, t in enumerate(spike_times):
+        future_spikes = spike_times[i+1:]
+        valid_diffs = future_spikes - t
+        valid_diffs = valid_diffs[valid_diffs <= max_lag]
+        if len(valid_diffs) > 0:
+            diffs.extend(valid_diffs)
+            diffs.extend(-valid_diffs)  # Include negative differences for symmetry
+
+    diffs = np.array(diffs)
+
+    # Create bins
+    bins = np.arange(-max_lag, max_lag + bin_size, bin_size)
+
+    # Compute histogram
+    hist, bin_edges = np.histogram(diffs, bins=bins) 
+
+    return hist
+
+
+def triple_exp(x, a, b, c, d, e, f, g, h):
+    return np.maximum(c * (np.exp(-(x - f) / a) - d * np.exp(-(x - f) / b)) + h * np.exp(-(x - f) / g) + e, 0)
+
+def fit_ACG(acg_narrow, plots=True):
+    acg_narrow = acg_narrow.copy()
+    acg_narrow[99:101, :] = 0  # set time-zero bin to zero (-0.5ms -> 0.5ms)
+    offset = 100
+    x = np.arange(0, 100) / 2  # [0, 0.5, 1, ..., 49.5] ms
+
+    # Initial guess, lower bounds, upper bounds
+    p0 = [20, 1, 30, 2, 0.5, 5, 1.5, 2]
+    lb = [1, 0.1, 0, 0, -30, 0, 0.1, 0]
+    ub = [500, 50, 500, 15, 50, 20, 5, 100]
+    bounds = (lb, ub)
+
+    n_cells = acg_narrow.shape[1]
+    fit_params = np.full((8, n_cells), np.nan)
+    rsquare = np.full(n_cells, np.nan)
+    first_positive_x = np.full(n_cells, np.nan)  # New array for first x where y > 0
+    plotf0 = np.zeros((100, n_cells))
+
+    for j in range(n_cells):
+        if not np.any(np.isnan(acg_narrow[:, j])):
+            y = acg_narrow[(x * 2 + offset).astype(int), j]
+            try:
+                popt, pcov = curve_fit(triple_exp, x, y, p0=p0, bounds=bounds, maxfev=10000)
+                fit_params[:, j] = popt
+                y_fit = triple_exp(x, *popt)
+                plotf0[:, j] = y_fit
+                # R-square calculation
+                ss_res = np.sum((y - y_fit) ** 2)
+                ss_tot = np.sum((y - np.mean(y)) ** 2)
+                rsquare[j] = 1 - (ss_res / ss_tot)
+
+                # Find first x where y > 0 using high-resolution x_fit
+                x_fit = np.arange(0, 100.1, 0.1) / 2  # [0, 0.05, 0.1, ..., 50] ms
+                y_fit_hr = triple_exp(x_fit, *popt)
+                positive_idx = np.where(y_fit_hr > 0)[0]
+                if positive_idx.size > 0:
+                    first_positive_x[j] = x_fit[positive_idx[0]]  # First x where y > 0
+
+
+            except RuntimeError:
+                print(f"Fit failed for cell {j}")
+
+    fit_params_out = {
+        'acg_tau_decay': fit_params[0, :],
+        'acg_tau_rise': fit_params[1, :],
+        'acg_c': fit_params[2, :],
+        'acg_d': fit_params[3, :],
+        'acg_asymptote': fit_params[4, :],
+        'acg_refrac': fit_params[5, :],
+        'acg_tau_burst': fit_params[6, :],
+        'acg_h': fit_params[7, :],
+        'acg_fit_rsquare': rsquare,
+        'acg_first_positive_x': first_positive_x  # New output parameter
+    }
+
+    return fit_params_out
+
+
+def classify_units(df_good):
+    """Autocorrelogram measures and cell type of each unit of a table; returns a new table.
+
+    The computation of ``run_functional_cell_types`` on the good units, without its files:
+
+    - ``auto_corr`` and ``bursting_index`` (``calculate_burst_index``), ``mean_firing_rate``
+      (``calculate_mean_firing_rate``), ``mean_inter_spike_interval`` and
+      ``mode_inter_spike_interval`` (mean and mode of the inter-spike intervals);
+    - ``tau_rise_python`` and ``acg_first_positive_x``: the triple-exponential fit (``fit_ACG``) of
+      the autocorrelogram in 0.5 ms bins (``acg_narrow``);
+    - ``buzaki_py_cell_type``: ``narrow_spike_interneurons`` where ``peak_to_valley`` <= 0.425 ms
+      or ``mean_firing_rate`` >= 10 Hz; of the others, ``wide_spike_interneurons`` where
+      ``tau_rise_python`` >= 6 ms and ``pyramidal`` where it is < 6 ms (``None`` where the fit
+      failed);
+    - ``buzaki_cell_type``: the same with ``matlab_acg_tau_rise_1`` > 6 ms for the wide-spike
+      interneurons, where the table has that column;
+    - ``assy``: asymmetry of the two maxima of ``waveform``, (b - a) / (a + b) with a the maximum of
+      the first 29 samples and b that of the rest, where the table has that column.
+
+    Needs the columns ``spike_times`` (seconds) and ``peak_to_valley`` (seconds).
+    """
+    from scipy.stats import mode
+
+    df_good = df_good.copy()
+    bursting_index=[]
+    mean_firing_rate=[]
+    auto_corr=[]
+    fits_para = []
+    mean_inter_spike_interval = []
+    mode_inter_spike_interval = []
+    for i in range(len(df_good)):
+        spike_times=df_good["spike_times"][:].iloc[i][:]
+        _, autocorr_temp, bursting_index_temp = calculate_burst_index(spike_times)
+        hist_narrow = acg_narrow(spike_times)
+        fits_para.append(hist_narrow)
+        bursting_index.append(bursting_index_temp)
+        auto_corr.append(autocorr_temp)
+        mean_firing_rate.append(calculate_mean_firing_rate(spike_times)) 
+        isis = np.diff(spike_times)
+        mean_inter_spike_interval.append(np.mean(isis))
+        mode_inter_spike_interval.append(mode(isis, keepdims=True)[0][0])
+    df_good["auto_corr"] = pd.Series(auto_corr, index=df_good.index, dtype=object)
+    df_good["bursting_index"] = bursting_index
+    df_good["mean_firing_rate"] = mean_firing_rate
+    df_good["mean_inter_spike_interval"] = mean_inter_spike_interval
+    df_good["mode_inter_spike_interval"] = mode_inter_spike_interval
+    df_good["fit_para"] = None
+
+    narrow_acgs = np.array(fits_para).T
+    para = fit_ACG(narrow_acgs, plots=False)
+    df_good['tau_rise_python']=para['acg_tau_rise']
+    df_good['acg_first_positive_x']=para['acg_first_positive_x']
+
+    buzaki_py_cell_type = []
+    buzaki_cell_type = []
+    for i in range(len(df_good)):
+        label = None
+        if (df_good['peak_to_valley'].iloc[i] <= 0.000425)|(df_good['mean_firing_rate'].iloc[i] >= 10):
+            label = "narrow_spike_interneurons"
+        elif  (df_good['peak_to_valley'].iloc[i] > 0.000425) & ((df_good['tau_rise_python'].iloc[i])  >= 6):
+            label = "wide_spike_interneurons"
+        elif (df_good['peak_to_valley'].iloc[i] > 0.000425) & (df_good['mean_firing_rate'].iloc[i] < 10) & ((df_good['tau_rise_python'].iloc[i])  < 6):
+            label = "pyramidal"
+        buzaki_py_cell_type.append(label)
+        if 'matlab_acg_tau_rise_1' in df_good.columns:
+            label = None
+            if (df_good['peak_to_valley'].iloc[i] <= 0.000425)|(df_good['mean_firing_rate'].iloc[i] >= 10):
+                label = "narrow_spike_interneurons"
+            elif  (df_good['peak_to_valley'].iloc[i] > 0.000425) & (df_good['matlab_acg_tau_rise_1'].iloc[i]> 6):
+                label = "wide_spike_interneurons"
+            elif (df_good['peak_to_valley'].iloc[i] > 0.000425) & (df_good['mean_firing_rate'].iloc[i] < 10):
+                label = "pyramidal"
+            buzaki_cell_type.append(label)
+    df_good['buzaki_py_cell_type'] = pd.Series(buzaki_py_cell_type, index=df_good.index, dtype=object)
+    if buzaki_cell_type:
+        df_good['buzaki_cell_type'] = pd.Series(buzaki_cell_type, index=df_good.index, dtype=object)
+
+    if 'waveform' in df_good.columns:
+        assy=[]
+        for wave in df_good['waveform']:
+            a = np.max(wave[:29])
+            b = np.max(wave[29:])
+            temp = (b-a)/(a+b)
+            assy.append(temp)
+        df_good['assy'] = pd.Series(assy, index=df_good.index, dtype=object)
+    return df_good
+
+
+def speed_score(spike_times, frame_times, smoothed_speed, sigma_ms, dt=None, n_shuffles=0, shift_range=90):
+    """Speed score of one unit: Pearson correlation of its firing rate with the running speed.
+
+    The spikes are counted between the frames of the tracking, divided by the frame interval ``dt``
+    (by default the mode of the intervals, rounded to 0.01 s) and smoothed with a Gaussian of
+    ``sigma_ms``; the rate is correlated with ``smoothed_speed`` (``spatial.pos2speed``), frame by
+    frame. For each of ``n_shuffles`` the rate is shifted circularly by a random number of frames
+    within +-``shift_range`` s (``numpy.random.randint``) and correlated again.
+
+    Returns the score, the firing rate per frame and the list of shuffled scores.
+    """
+    from scipy import stats
+    from scipy.ndimage import gaussian_filter1d
+    from scipy.stats import pearsonr
+
+    if dt is None:
+        dt = round(stats.mode(np.diff(frame_times), keepdims=True).mode[0],2)
+    mode_val = dt
+
+    # --- 1. Bin spike times into spike counts per frame interval ---
+    spike_counts, _ = np.histogram(spike_times, bins=frame_times)
+
+    # --- 3. Create Gaussian smoothing kernel ---
+    sigma_samples = sigma_ms / 1000 / dt  # convert ms to samples
+
+    # --- 4. Smooth the spike counts to get firing rate (spikes/s) ---
+    firing_rate = gaussian_filter1d(spike_counts / dt, sigma=sigma_samples)
+
+    speed = smoothed_speed[:len(firing_rate)]  # make sure dimensions match
+
+    # --- Compute Pearson correlation ---
+    valid = ~np.isnan(firing_rate) & ~np.isnan(speed)
+    r, pval = pearsonr(firing_rate[valid], speed[valid])
+    temp_shuffle = []
+
+    for ii in range(n_shuffles):
+        # Random circular shift
+        max_shift_bins = int(shift_range / mode_val)
+        shift = np.random.randint(-max_shift_bins, max_shift_bins + 1)
+        firing_rate_shifted = np.roll(firing_rate, shift)
+        r_shuffle, pval = pearsonr(firing_rate_shifted[valid], speed[valid])
+        temp_shuffle.append(r_shuffle)
+    return r, firing_rate, temp_shuffle
+
+
+
+def save_rate_map_image(combined_array, spike_times, path, map_color='jet'):
+    """Draw the rate map of one unit (100 x 100 bins, smoothing 0.1) without axes and save it.
+
+    ``combined_array`` (time, x, y) and ``spike_times`` are the positions and the spikes above the
+    speed threshold (``spatial.pos2speed`` and ``spatial.Speed_filtered_spikes``). The images are
+    the thumbnails of Fig 4.
+    """
+    import matplotlib.pyplot as plt
+    import cr_ca1_analysis.spatial as mapp
+
+    maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.01, smoothing=0.1)
+    rate_map = maps.rate_map(combined_array[:,1], combined_array[:,2], combined_array[:,0], spike_times)
+    fig = plt.figure()
+    ax = fig.add_subplot(111, xlim=[0, 1], ylim=[0, 1], aspect=1)
+    ax.imshow(rate_map, interpolation='none', origin='upper',
+            extent=(0, 1, 0, 1), vmin=0.01, cmap=fr'{map_color}')
+    ax.grid(False)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.spines['bottom'].set_visible(False)
+    ax.spines['left'].set_visible(False)
+    ax.set_axis_off()
+    fig.savefig(path, bbox_inches='tight', pad_inches=0, transparent=True)
+    plt.close(fig)
 
 
 # ================================================================================================
@@ -51,195 +404,14 @@ def run_functional_cell_types():
 
     # %% [1]
 
-    def calculate_burst_index(spike_times, bin_size=0.001, max_lag=0.1):
-        """
-        Calculate the burst index from spike times (in seconds) using the auto-correlogram.
-
-        Parameters:
-        spike_times : array-like
-            List or array of spike times in seconds.
-        bin_size : float, optional
-            Bin size for the auto-correlogram in seconds (default: 0.001 s = 1 ms).
-        max_lag : float, optional
-            Maximum lag for the auto-correlogram in seconds (default: 0.05 s = 50 ms).
-
-        Returns:
-        float
-            Burst index ranging from -1 to 1. Returns np.nan if insufficient data.
-        """
-        # Input validation
-        spike_times = np.array(spike_times, dtype=float)
-        if len(spike_times) < 2:
-            raise ValueError("At least two spike times are required.")
-        if max_lag <= 0 or bin_size <= 0:
-            raise ValueError("max_lag and bin_size must be positive.")
-
-        # Sort spike times for efficiency
-        spike_times = np.sort(spike_times)
-
-        # Compute pairwise differences efficiently
-        diffs = []
-        for i, t in enumerate(spike_times):
-            future_spikes = spike_times[i+1:]
-            valid_diffs = future_spikes - t
-            valid_diffs = valid_diffs[valid_diffs <= max_lag]
-            if len(valid_diffs) > 0:
-                diffs.extend(valid_diffs)
-
-        diffs = np.array(diffs)
-
-        # Create bins
-        bins = np.arange(-max_lag, max_lag + bin_size, bin_size)
-
-        # Compute histogram
-        hist, bin_edges = np.histogram(diffs, bins=bins)
-
-        autocorr = hist / (np.sum(hist))
-
-
-        # Calculate indices for baseline (40-50 ms = 0.04-0.05 s) and peak (0-10 ms = 0-0.01 s)
-        baseline_idx = np.where((bins[:-1] >= 0.05) & (bins[:-1] < 0.1))[0]
-        peak_idx = np.where((bins[:-1] >= 0) & (bins[:-1] <= 0.006))[0]
-
-        # Check if indices are valid
-        if len(baseline_idx) == 0 or len(peak_idx) == 0:
-            return np.nan
-
-        # Calculate baseline (mean value between 40 and 50 ms)
-        baseline = np.mean(autocorr[baseline_idx])
-
-        # Calculate peak (max value between 0 and 10 ms)
-        peak = np.max(autocorr[peak_idx]) if len(peak_idx) > 0 else 0
-
-        # Calculate burst amplitude
-        burst_amplitude = peak - baseline
-
-        # Normalize burst amplitude
-        if burst_amplitude > 0:
-            # Normalize to peak for positive amplitudes
-            burst_index = burst_amplitude / peak if peak != 0 else 0
-        else:
-            # Normalize to baseline for negative amplitudes
-            burst_index = burst_amplitude / baseline if baseline != 0 else 0
-
-        return hist, autocorr, burst_index
-
-    def calculate_mean_firing_rate(spike_times):
-        """
-        Calculate mean firing rate (spikes per second) from a list of spike times in seconds.
-
-        Parameters:
-        - spike_times: List or array of spike times in seconds
-
-        Returns:
-        - firing_rate: Mean firing rate in Hz (spikes/second)
-        """
-        if len(spike_times) < 1:
-            return 0.0
-        total_spikes = len(spike_times)
-        time_span = max(spike_times) - min(spike_times) if total_spikes > 1 else 1.0  # Avoid division by zero
-        return total_spikes / time_span
-
+    # calculate_burst_index and calculate_mean_firing_rate are functions of this module
 
     # %% [2]
     from scipy.optimize import curve_fit
     import multiprocessing
     from functools import partial
 
-    def acg_narrow(spike_times):
-        bin_size=0.0005
-        max_lag=0.05
-        spike_times = np.array(spike_times, dtype=float)
-        if len(spike_times) < 2:
-            raise ValueError("At least two spike times are required.")
-        if max_lag <= 0 or bin_size <= 0:
-            raise ValueError("max_lag and bin_size must be positive.")
-
-        # Sort spike times for efficiency
-        spike_times = np.sort(spike_times)
-
-        # Compute pairwise differences efficiently
-        diffs = []
-        for i, t in enumerate(spike_times):
-            future_spikes = spike_times[i+1:]
-            valid_diffs = future_spikes - t
-            valid_diffs = valid_diffs[valid_diffs <= max_lag]
-            if len(valid_diffs) > 0:
-                diffs.extend(valid_diffs)
-                diffs.extend(-valid_diffs)  # Include negative differences for symmetry
-
-        diffs = np.array(diffs)
-
-        # Create bins
-        bins = np.arange(-max_lag, max_lag + bin_size, bin_size)
-
-        # Compute histogram
-        hist, bin_edges = np.histogram(diffs, bins=bins) 
-
-        return hist
-
-    from scipy.optimize import curve_fit
-    from scipy.optimize import curve_fit
-
-    def triple_exp(x, a, b, c, d, e, f, g, h):
-        return np.maximum(c * (np.exp(-(x - f) / a) - d * np.exp(-(x - f) / b)) + h * np.exp(-(x - f) / g) + e, 0)
-
-    def fit_ACG(acg_narrow, plots=True):
-        acg_narrow = acg_narrow.copy()
-        acg_narrow[99:101, :] = 0  # set time-zero bin to zero (-0.5ms -> 0.5ms)
-        offset = 100
-        x = np.arange(0, 100) / 2  # [0, 0.5, 1, ..., 49.5] ms
-
-        # Initial guess, lower bounds, upper bounds
-        p0 = [20, 1, 30, 2, 0.5, 5, 1.5, 2]
-        lb = [1, 0.1, 0, 0, -30, 0, 0.1, 0]
-        ub = [500, 50, 500, 15, 50, 20, 5, 100]
-        bounds = (lb, ub)
-
-        n_cells = acg_narrow.shape[1]
-        fit_params = np.full((8, n_cells), np.nan)
-        rsquare = np.full(n_cells, np.nan)
-        first_positive_x = np.full(n_cells, np.nan)  # New array for first x where y > 0
-        plotf0 = np.zeros((100, n_cells))
-
-        for j in range(n_cells):
-            if not np.any(np.isnan(acg_narrow[:, j])):
-                y = acg_narrow[(x * 2 + offset).astype(int), j]
-                try:
-                    popt, pcov = curve_fit(triple_exp, x, y, p0=p0, bounds=bounds, maxfev=10000)
-                    fit_params[:, j] = popt
-                    y_fit = triple_exp(x, *popt)
-                    plotf0[:, j] = y_fit
-                    # R-square calculation
-                    ss_res = np.sum((y - y_fit) ** 2)
-                    ss_tot = np.sum((y - np.mean(y)) ** 2)
-                    rsquare[j] = 1 - (ss_res / ss_tot)
-
-                    # Find first x where y > 0 using high-resolution x_fit
-                    x_fit = np.arange(0, 100.1, 0.1) / 2  # [0, 0.05, 0.1, ..., 50] ms
-                    y_fit_hr = triple_exp(x_fit, *popt)
-                    positive_idx = np.where(y_fit_hr > 0)[0]
-                    if positive_idx.size > 0:
-                        first_positive_x[j] = x_fit[positive_idx[0]]  # First x where y > 0
-
-
-                except RuntimeError:
-                    print(f"Fit failed for cell {j}")
-
-        fit_params_out = {
-            'acg_tau_decay': fit_params[0, :],
-            'acg_tau_rise': fit_params[1, :],
-            'acg_c': fit_params[2, :],
-            'acg_d': fit_params[3, :],
-            'acg_asymptote': fit_params[4, :],
-            'acg_refrac': fit_params[5, :],
-            'acg_tau_burst': fit_params[6, :],
-            'acg_h': fit_params[7, :],
-            'acg_fit_rsquare': rsquare,
-            'acg_first_positive_x': first_positive_x  # New output parameter
-        }
-
-        return fit_params_out
+    # acg_narrow, triple_exp and fit_ACG are functions of this module
 
     # %% [3]
     import os
@@ -593,24 +765,11 @@ def run_functional_cell_types():
             spike_times = Speed_filtered_spikes(temp_table['spike_times'].iloc[i],
                                 pos_cord[:,0],mask)
 
-            maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.01, smoothing=0.1)
-            rate_map = maps.rate_map(combined_array[:,1], combined_array[:,2], combined_array[:,0], spike_times)
-            fig = plt.figure()
-            ax = fig.add_subplot(111, xlim=[0, 1], ylim=[0, 1], aspect=1)
-            ax.imshow(rate_map, interpolation='none', origin='upper',
-                    extent=(0, 1, 0, 1), vmin=0.01, cmap=fr'{map_color}')
-            ax.grid(False)
-                        # Remove top and right spines
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            ax.spines['bottom'].set_visible(False)
-            ax.spines['left'].set_visible(False)
             id=temp_table.index[i]
-            ax.set_axis_off()
             if sublayer:
-                fig.savefig(paths.output(f"Results/rate map histogram/control/{sublayer}/{map_color}/{id}.png"), bbox_inches='tight', pad_inches=0, transparent=True)
+                save_rate_map_image(combined_array, spike_times, paths.output(f"Results/rate map histogram/control/{sublayer}/{map_color}/{id}.png"), map_color)
             else:
-                fig.savefig(paths.output(f"Results/rate map histogram/control/{map_color}/{id}.png"), bbox_inches='tight', pad_inches=0, transparent=True)
+                save_rate_map_image(combined_array, spike_times, paths.output(f"Results/rate map histogram/control/{map_color}/{id}.png"), map_color)
 
     import matplotlib.pyplot as plt
 
@@ -646,24 +805,11 @@ def run_functional_cell_types():
             spike_times = Speed_filtered_spikes(temp_table['spike_times'].iloc[i],
                                 pos_cord[:,0],mask)
 
-            maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.01, smoothing=0.1)
-            rate_map = maps.rate_map(combined_array[:,1], combined_array[:,2], combined_array[:,0], spike_times)
-            fig = plt.figure()
-            ax = fig.add_subplot(111, xlim=[0, 1], ylim=[0, 1], aspect=1)
-            ax.imshow(rate_map, interpolation='none', origin='upper',
-                    extent=(0, 1, 0, 1), vmin=0.01, cmap=fr'{map_color}')
-            ax.grid(False)
-                        # Remove top and right spines
-            ax.spines['top'].set_visible(False)
-            ax.spines['right'].set_visible(False)
-            ax.spines['bottom'].set_visible(False)
-            ax.spines['left'].set_visible(False)
             id=temp_table.index[i]
-            ax.set_axis_off()
             if sublayer:
-                fig.savefig(paths.output(f"Results/rate map histogram/exp/{sublayer}/{map_color}/{id}.png"), bbox_inches='tight', pad_inches=0, transparent=True)
+                save_rate_map_image(combined_array, spike_times, paths.output(f"Results/rate map histogram/exp/{sublayer}/{map_color}/{id}.png"), map_color)
             else:
-                fig.savefig(paths.output(f"Results/rate map histogram/exp/{map_color}/{id}.png"), bbox_inches='tight', pad_inches=0, transparent=True)
+                save_rate_map_image(combined_array, spike_times, paths.output(f"Results/rate map histogram/exp/{map_color}/{id}.png"), map_color)
 
 
 # ================================================================================================
@@ -739,43 +885,11 @@ def run_speed_scores():
         for i in units.index:
             speed_t.append(t)
 
-            # --- Example data ---
-            # Simulated spike times (in seconds)
-            spike_times = units[i].index.values  # 500 spikes over 10 seconds
-
-            frame_times = t  # From 0 to 10 seconds
-
-            # --- 1. Bin spike times into spike counts per frame interval ---
-            spike_counts, _ = np.histogram(spike_times, bins=frame_times)
-
-            # --- 2. Estimate dt (inter-frame interval) ---
-            dt = mode_val  # Should be ~1 / frame_rate
-
-            # --- 3. Create Gaussian smoothing kernel with sigma = 250 ms ---
-            sigma_ms = 100  # in milliseconds
-            sigma_samples = sigma_ms / 1000 / dt  # convert ms to samples
-
-            # --- 4. Smooth the spike counts to get firing rate (spikes/s) ---
-            firing_rate = gaussian_filter1d(spike_counts / dt, sigma=sigma_samples)
-
-            speed = smoothed_speed[:len(firing_rate)]  # make sure dimensions match
-
-            # --- Compute Pearson correlation ---
-            valid = ~np.isnan(firing_rate) & ~np.isnan(speed)
-            r, pval = pearsonr(firing_rate[valid], speed[valid])
+            spike_times = units[i].index.values
+            r, firing_rate, temp_shuffle = speed_score(spike_times, t, smoothed_speed, sigma_ms=100, dt=mode_val, n_shuffles=100)
             speed_scores.append(r)
             speed_collect.append(smoothed_speed)
             FR.append(firing_rate)
-            temp_shuffle = []
-            shift_range=90
-
-            for ii in range(100):
-                # Random circular shift
-                max_shift_bins = int(shift_range / mode_val)
-                shift = np.random.randint(-max_shift_bins, max_shift_bins + 1)
-                firing_rate_shifted = np.roll(firing_rate, shift)
-                r_shuffle, pval = pearsonr(firing_rate_shifted[valid], speed[valid])
-                temp_shuffle.append(r_shuffle)
             shuffle_speed_scores.append(temp_shuffle)
 
     df_loaded_cell_type['speed_scores']=None
@@ -803,33 +917,7 @@ def run_speed_scores():
     fr = []
     for i in units.index:
 
-        t = units['speed_t'].loc[i]
-        dt= np.diff(t)
-        mode_val = round(stats.mode(dt, keepdims=True).mode[0],2)
-        # --- Example data ---
-        # Simulated spike times (in seconds)
-        spike_times = units['spike_times'].loc[i]  # 500 spikes over 10 seconds
-
-        frame_times =  units['speed_t'].loc[i]  # From 0 to 10 seconds
-
-        # --- 1. Bin spike times into spike counts per frame interval ---
-        spike_counts, _ = np.histogram(spike_times, bins=frame_times)
-
-        # --- 2. Estimate dt (inter-frame interval) ---
-        dt = mode_val  # Should be ~1 / frame_rate
-
-        # --- 3. Create Gaussian smoothing kernel with sigma = 250 ms ---
-        sigma_ms = 250  # in milliseconds
-        sigma_samples = sigma_ms / 1000 / dt  # convert ms to samples
-
-        # --- 4. Smooth the spike counts to get firing rate (spikes/s) ---
-        firing_rate = gaussian_filter1d(spike_counts / dt, sigma=sigma_samples)
-        smoothed_speed = units['speed_collect'].loc[i]
-        speed = smoothed_speed[:len(firing_rate)]  # make sure dimensions match
-
-        # --- Compute Pearson correlation ---
-        valid = ~np.isnan(firing_rate) & ~np.isnan(speed)
-        r, pval = pearsonr(firing_rate[valid], speed[valid])
+        r, firing_rate, _ = speed_score(units['spike_times'].loc[i], units['speed_t'].loc[i], units['speed_collect'].loc[i], sigma_ms=250)
         print(r)
         scores.append(r)
         fr.append(firing_rate)

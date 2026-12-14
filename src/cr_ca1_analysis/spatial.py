@@ -9,6 +9,7 @@ Parts of this module, in this order:
     functional_scores                     functions
     data                                  functions
     tracking_plot                         functions
+    place-cell measures                   functions
     functional_place_cells                step functional_place_cells
 
 A step is run with ``python -m cr_ca1_analysis.spatial <step>``; without a step the steps are listed.
@@ -2307,6 +2308,188 @@ def plot_occupancy(x, y, t, bin_size=0.05, box_size=1,
 
 
 # ================================================================================================
+# place-cell measures
+# ================================================================================================
+def running_position(position_cord, smoothed_speed):
+    """Running epochs and the positions inside them.
+
+    ``position_cord`` is the array of ``load_speed_fromNWB`` (time, x, y) and ``smoothed_speed``
+    the speed at each of its samples (that of ``pos2speed``, or the unsmoothed speed of
+    ``position_speed``). Returns the epochs with speed > 0.05 (``find_run_indices``) as
+    a pynapple ``IntervalSet`` and the positions restricted to them as a DataFrame with the columns
+    ``X`` and ``Y`` and the time as index.
+    """
+    import pynapple as nap
+
+    time_stemp = position_cord[:,0]
+    starts,stops = find_run_indices(smoothed_speed, threshold=0.05)
+    run_ep = nap.IntervalSet(start=time_stemp[starts], end=time_stemp[stops], time_units='s')
+    positions = nap.TsdFrame(t=position_cord[:,0], d=position_cord[:,1:3], columns=['X', 'Y'])
+    speed_filtered = positions.restrict(run_ep).as_dataframe()
+    return run_ep, speed_filtered
+
+
+def shuffule_spi_test(x, y, times, spikes_times, n_itters, n_jobs=-1):
+    """Spatial scores of time-shifted spike trains.
+
+    In each of ``n_itters`` iterations all spikes are shifted by one random time between 0 and the
+    median of ``times``; a spike shifted past the last spike is moved to (last spike - shifted
+    time), which lies before the first position sample and so drops out of the map. The rate map
+    (20 x 20 bins, smoothing 0.05) of the shifted train gives the information rate, the information
+    content, the sparsity and the selectivity (``map_stats_pdf``).
+
+    The shifts are drawn with ``random.uniform`` before the iterations are run in ``n_jobs``
+    processes, so that ``random.seed`` fixes them.
+
+    Returns four lists of length ``n_itters``.
+    """
+    from joblib import Parallel, delayed
+
+    maps = SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
+    x, y, times = np.asarray(x), np.asarray(y), np.asarray(times)
+    max_shift = np.median(times)
+    occupancy_map = maps.occupancy_map(x, y, times, mask_zero_occupancy=False)
+    px = occupancy_map / np.sum(occupancy_map)
+    spikes = np.asarray(spikes_times, dtype=float)
+    values = [random.uniform(0, max_shift) for _ in range(n_itters)]
+    if len(spikes) == 0:
+        return [np.nan] * n_itters, [np.nan] * n_itters, [np.nan] * n_itters, [np.nan] * n_itters
+
+    def single_iteration(value):
+        shifted = spikes + value
+        new_spikes_times = np.where(shifted < spikes[-1], shifted, spikes[-1] - shifted)
+        rate_map = maps.rate_map(x, y, times, new_spikes_times)
+        information, sparsity, selectivity, mean_rate = map_stats_pdf(rate_map, px)
+        return (information['rate'], information['content'], sparsity, selectivity)
+
+    if n_jobs == 1:
+        results = [single_iteration(value) for value in values]
+    else:
+        results = Parallel(n_jobs=n_jobs)(delayed(single_iteration)(value) for value in values)
+
+    result_info_rate = [r[0] for r in results]
+    result_content_rate = [r[1] for r in results]
+    result_sparsity_rate = [r[2] for r in results]
+    result_selectivity_rate = [r[3] for r in results]
+
+    return result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate
+
+
+def position_speed(t, x, y):
+    """Speed at each position sample, not smoothed: the ``speeds`` of ``pos2speed`` before its
+    mask (distance to the sample before, times the sampling rate; 0 for the first sample)."""
+    interval = round(np.median(np.diff(t)), 4)
+    speeds = np.sqrt(np.diff(x)**2 + np.diff(y)**2) * (1 / interval)
+    return np.insert(speeds, 0, 0)
+
+
+def half_session_stability(x, y, t, s, smoothing=0.05):
+    """Correlation of the rate maps (20 x 20 bins) of the two halves of the session, split at the
+    middle of the time axis (``masked_corrcoef2d``). ``x``, ``y``, ``t`` are the positions and
+    ``s`` the spike times inside the running epochs."""
+    # Get the midpoint time value
+    midpoint = (t[0] + t[-1]) / 2
+
+    # Split t, x, y into first and second halves
+    mask_first_half = t < midpoint
+    mask_second_half = t >= midpoint
+
+    t_first_half = t[mask_first_half]
+    x_first_half = x[mask_first_half]
+    y_first_half = y[mask_first_half]
+
+    t_second_half = t[mask_second_half]
+    x_second_half = x[mask_second_half]
+    y_second_half = y[mask_second_half]
+
+    # Split spikes times s using the same midpoint value
+    s_first_half = s[s < midpoint]
+    s_second_half = s[s >= midpoint]
+
+    maps = SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=smoothing)
+    rate_map_first_half = maps.rate_map(x_first_half, y_first_half, t_first_half, s_first_half)
+    rate_second_half = maps.rate_map(x_second_half, y_second_half, t_second_half, s_second_half)
+
+    return masked_corrcoef2d(rate_map_first_half, rate_second_half).data[0][1]
+
+
+def place_cell_measures(x, y, t, s, n_shuffles=1000, n_jobs=-1):
+    """Spatial measures of one unit from its spikes and the positions during running.
+
+    The body of the unit loop of ``run_functional_place_cells``. All maps have 20 x 20 bins of a
+    1 x 1 box.
+
+    - ``stability_ma``: ``half_session_stability`` with smoothing 0.05;
+    - ``Coherence``: ``coherence`` of the unsmoothed rate map;
+    - ``Fields_number`` and ``Field_size``: fields of the smoothed rate map
+      (``separate_fields_by_dilation``, at least 9 bins); the size is that of the first field in
+      percent of the bins;
+    - ``Information_rate``, ``Information_content_rate``, ``Sparsity``, ``Selectivity`` and
+      ``Averate_rate``: ``map_stats_pdf`` of the smoothed rate map and the occupancy;
+    - ``Boarder_score``: ``border_scores_border_score`` of the smoothed rate map and its fields;
+    - ``Information_rate_shuffle``, ``Information_content_rate_shuffle``, ``Sparsity_shuffle``
+      and ``Selectivity_shuffle``: ``shuffule_spi_test`` with ``n_shuffles`` iterations.
+
+    Parameters
+    ----------
+    x, y, t : positions and their times inside the running epochs (``running_position``)
+    s : spike times inside the running epochs
+
+    Returns a dict with the names above.
+    """
+    out = {}
+    maps1 = SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0)
+    rate_map1 = maps1.rate_map(x, y, t, s)
+
+    maps = SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
+    out['stability_ma'] = half_session_stability(x, y, t, s, smoothing=0.05)
+
+    out['Coherence'] = coherence(rate_map1, normalize='on')
+
+    rate_map = maps.rate_map(x, y, t, s)
+    fields = separate_fields_by_dilation(rate_map, 
+                                    minimum_field_area=9)
+    fiesld_afremoval_array = remove_fields_by_area(fields, minimum_field_area=9)
+    fiesld_afremoval=fiesld_afremoval_array.flatten()
+    fileds_num = len(np.unique(fiesld_afremoval.flatten()))-1
+    fileds_size = len(fiesld_afremoval[np.where(fiesld_afremoval==1)])/len(fiesld_afremoval) * 100
+    out['Fields_number'] = fileds_num
+    out['Field_size'] = fileds_size
+    occupancy_map = maps.occupancy_map(x, y, t, mask_zero_occupancy=False)
+    px = occupancy_map/np.sum(occupancy_map)
+    out['Information_rate'] = map_stats_pdf(rate_map,px)[0]['rate']
+    out['Information_content_rate'] = map_stats_pdf(rate_map,px)[0]['content']
+    out['Averate_rate'] = map_stats_pdf(rate_map,px)[3]
+    out['Sparsity'] = map_stats_pdf(rate_map,px)[1]
+    out['Selectivity'] = map_stats_pdf(rate_map,px)[2]
+    out['Boarder_score'] = border_scores_border_score(rate_map, fiesld_afremoval_array)
+    result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate = shuffule_spi_test(list(x),
+                                                                                                    list(y),
+                                                                                                    list(t), 
+                                                                                                    list(s), 
+                                                                                                    n_shuffles, n_jobs=n_jobs)
+    out['Information_rate_shuffle'] = result_info_rate
+    out['Information_content_rate_shuffle'] = result_content_rate
+    out['Sparsity_shuffle'] = result_sparsity_rate
+    out['Selectivity_shuffle'] = result_selectivity_rate
+    return out
+
+
+def shuffling_test(final_df):
+    """``h_0_place_cell`` of each row: 1 where ``Information_content_rate`` is above the 95th
+    percentile of ``Information_content_rate_shuffle``, else 0."""
+    h_0_place_cell = []
+    for i in range(len(final_df)):
+        quantile_975 = np.nanpercentile(np.array(final_df['Information_content_rate_shuffle'].iloc[i][:]), 95)
+        if final_df['Information_content_rate'].iloc[i] > quantile_975:
+            h_0_place_cell.append(1)
+        else:
+            h_0_place_cell.append(0)
+    return pd.Series(h_0_place_cell, index=final_df.index, dtype=object)
+
+
+
+# ================================================================================================
 # functional_place_cells
 # ================================================================================================
 """Place-cell measures (stability, in-field peak firing) added to the functional-properties table.
@@ -2350,11 +2533,7 @@ def run_functional_place_cells():
                                     position_cord[:,2], # y
                                     filter_speed=True, 
                                     min_speed = 0.05)
-        time_stemp = position_cord[:,0]
-        starts,stops = find_run_indices(smoothed_speed, threshold=0.05)
-        run_ep = nap.IntervalSet(start=time_stemp[starts], end=time_stemp[stops], time_units='s')
-        positions = nap.TsdFrame(t=position_cord[:,0], d=position_cord[:,1:3], columns=['X', 'Y'])
-        speed_filtered = positions.restrict(run_ep).as_dataframe()
+        run_ep, speed_filtered = running_position(position_cord, smoothed_speed)
         df_temp['Information_rate'] = None
         df_temp['Information_content_rate'] = None
         df_temp['Sparsity'] = None
@@ -2376,78 +2555,12 @@ def run_functional_place_cells():
             spikes_time = list(row['spike_times'].values[0])
             temp = nap.Ts(spikes_time, time_units='s')
             spikes_time_speed_filtered = temp.restrict(run_ep)
-            maps1 = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0)
-            rate_map1 = maps1.rate_map(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, spikes_time_speed_filtered.times())
-
-            t = speed_filtered.index.values
-            x = speed_filtered['X'].values
-            y = speed_filtered['Y'].values
-            s = spikes_time_speed_filtered.times()
-
-            # Get the midpoint time value
-            midpoint = (t[0] + t[-1]) / 2
-
-            # Split t, x, y into first and second halves
-            mask_first_half = t < midpoint
-            mask_second_half = t >= midpoint
-
-            t_first_half = t[mask_first_half]
-            x_first_half = x[mask_first_half]
-            y_first_half = y[mask_first_half]
-
-            t_second_half = t[mask_second_half]
-            x_second_half = x[mask_second_half]
-            y_second_half = y[mask_second_half]
-
-            # Split spikes times s using the same midpoint value
-            s_first_half = s[s < midpoint]
-            s_second_half = s[s >= midpoint]
-
-            maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
-            rate_map_first_half = maps.rate_map(x_first_half, y_first_half, t_first_half, s_first_half)
-            rate_second_half = maps.rate_map(x_second_half, y_second_half, t_second_half, s_second_half)
-
-
-            df_temp['stability_ma'].iloc[[i]] = masked_corrcoef2d(rate_map_first_half, rate_second_half).data[0][1]
-
-            df_temp['Coherence'].iloc[i] = coherence(rate_map1, normalize='on')  # noqa: F821, F823 - defined only later in the source: coherence
-
-            rate_map = maps.rate_map(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, spikes_time_speed_filtered.times())
-            fields = separate_fields_by_dilation(rate_map, 
-                                            minimum_field_area=9)
-            fiesld_afremoval_array = remove_fields_by_area(fields, minimum_field_area=9)
-            fiesld_afremoval=fiesld_afremoval_array.flatten()
-            fileds_num = len(np.unique(fiesld_afremoval.flatten()))-1
-            fileds_size = len(fiesld_afremoval[np.where(fiesld_afremoval==1)])/len(fiesld_afremoval) * 100
-            df_temp['Fields_number'].iloc[i] = fileds_num
-            df_temp['Field_size'].iloc[i] = fileds_size
-            occupancy_map = maps.occupancy_map(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, mask_zero_occupancy=False)
-            px = occupancy_map/np.sum(occupancy_map)
-            df_temp['Information_rate'].iloc[[i]] = map_stats_pdf(rate_map,px)[0]['rate']
-            df_temp['Information_content_rate'].iloc[[i]] = map_stats_pdf(rate_map,px)[0]['content']
-            df_temp['Averate_rate'].iloc[[i]]=map_stats_pdf(rate_map,px)[3]
-            df_temp['Sparsity'].iloc[[i]] = map_stats_pdf(rate_map,px)[1]
-            df_temp['Selectivity'].iloc[[i]] = map_stats_pdf(rate_map,px)[2]
-            df_temp['Boarder_score'].iloc[[i]] = border_score(rate_map, fiesld_afremoval_array)
-            result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate = shuffule_spi_test(list(speed_filtered['X'].values),  # noqa: F821 - defined only later in the source: shuffule_spi_test
-                                                                                                            list(speed_filtered['Y'].values),
-                                                                                                            list(speed_filtered.index.values), 
-                                                                                                            list(spikes_time_speed_filtered.times()), 
-                                                                                                            1000)
-            df_temp['Information_rate_shuffle'].iloc[i] = result_info_rate
-            df_temp['Information_content_rate_shuffle'].iloc[i] = result_content_rate
-            df_temp['Sparsity_shuffle'].iloc[i] = result_sparsity_rate
-            df_temp['Selectivity_shuffle'].iloc[i] = result_selectivity_rate
+            measures = place_cell_measures(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, spikes_time_speed_filtered.times(), n_shuffles=1000)
+            for name, value in measures.items():
+                df_temp[name].iloc[i] = value
         all_tabbles.append(df_temp)
     final_df = pd.concat(all_tabbles, ignore_index=True)
-    final_df['h_0_place_cell']=None
-
-    for i in range(len(final_df)):
-        quantile_975 = np.nanpercentile(np.array(final_df['Information_content_rate_shuffle'].iloc[i][:]), 95)
-        if final_df['Information_content_rate'].iloc[i] > quantile_975:
-            final_df['h_0_place_cell'].iloc[i]=1
-        else:
-            final_df['h_0_place_cell'].iloc[i]=0
+    final_df['h_0_place_cell'] = shuffling_test(final_df)
 
     # Optional: Save to file
     final_df.to_pickle(paths.project('tables/functional_properties_with_python_measurements_with_stability.pkl'))
@@ -2546,7 +2659,7 @@ def run_functional_place_cells():
         spikes_time_speed_filtered = temp.restrict(run_ep)
         maps1 = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0)
         rate_map1 = maps1.rate_map(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, spikes_time_speed_filtered.times())
-        df_temp['Coherence'].iloc[i] = coherence(rate_map1, normalize='on')  # noqa: F821 - defined only later in the source: coherence
+        df_temp['Coherence'].iloc[i] = coherence(rate_map1, normalize='on')
 
         maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
         rate_map = maps.rate_map(speed_filtered['X'].values, speed_filtered['Y'].values, speed_filtered.index.values, spikes_time_speed_filtered.times())
@@ -2572,7 +2685,7 @@ def run_functional_place_cells():
         except Exception as e:
             df_temp['Boarder_score'].iloc[[i]] = None
 
-        result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate = shuffule_spi_test(list(speed_filtered['X'].values),  # noqa: F821 - defined only later in the source: shuffule_spi_test
+        result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate = shuffule_spi_test(list(speed_filtered['X'].values),
                                                                                                         list(speed_filtered['Y'].values),
                                                                                                         list(speed_filtered.index.values), 
                                                                                                         list(spikes_time_speed_filtered.times()), 
@@ -2588,128 +2701,7 @@ def run_functional_place_cells():
     from argparse import ArgumentParser
     import argparse
     import random
-    def coherence(map, normalize='on'):
-        """
-        Compute coherence of a map with optional normalization.
-
-        Parameters:
-        map : ndarray
-            Input 2D matrix
-        normalize : str, optional
-            'on' or 'off' for normalization (default: 'on')
-
-        Returns:
-        z : float
-            Coherence value, optionally normalized
-        """
-        # Input validation
-        def check_normalization(x):
-            return x.lower() in ['on', 'off']
-
-        def check_map(x):
-            return isinstance(x, np.ndarray) and x.ndim == 2 and x.size > 0
-
-        if not check_map(map):
-            raise ValueError("Map must be a non-empty 2D matrix")
-        if not check_normalization(normalize):
-            raise ValueError("normalize must be 'on' or 'off'")
-
-        # Convert normalize to boolean
-        do_normalization = normalize.lower() == 'on'
-
-        # Averaging kernel
-        K = np.array([
-            [0.125, 0.125, 0.125],
-            [0.125, 0, 0.125],
-            [0.125, 0.125, 0.125]
-        ])
-
-        # Handle NaN values
-        map = np.copy(map)
-        nan_idx = np.isnan(map)
-        if np.any(nan_idx):
-            map[nan_idx] = 0
-
-        # Compute convolution
-        avg_map = convolve2d(map, K, mode='same', boundary='fill', fillvalue=0)
-
-        # Reshape to linear arrays (row-major, matching MATLAB's reshape behavior)
-        avg_map_linear = avg_map.T.flatten()
-        map_linear = map.T.flatten()
-
-        # Compute correlation
-        z, _ = pearsonr(map_linear, avg_map_linear)
-
-        # Apply normalization if requested
-        if do_normalization:
-            z = np.arctanh(z)
-
-        return z
-
-
-    def shuffule_spi_test(x,y,times, spikes_times, n_itters):
-
-        maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
-        max_shift =  np.median(times)
-        occupancy_map = maps.occupancy_map(x, y, times, mask_zero_occupancy=False)
-        px = occupancy_map/np.sum(occupancy_map)
-        result_info_rate = []
-        result_content_rate = []
-        result_sparsity_rate = []
-        result_selectivity_rate = []
-        for i in range(n_itters):
-            value = random.uniform(0, max_shift)
-            new_spikes_times = []
-
-            for t in spikes_times:
-                if (t + value) < spikes_times[-1]:
-                    new_spikes_times.append(t + value)
-                else:
-                    new_spikes_times.append((spikes_times[-1]  - (t + value)))
-
-            rate_map = maps.rate_map(x, y, times, new_spikes_times)
-            information, sparsity, selectivity , mean_rate = map_stats_pdf(rate_map,px)
-
-            result_info_rate.append(information['rate'])
-            result_content_rate.append(information['content'])
-            result_sparsity_rate.append(sparsity)
-            result_selectivity_rate.append(selectivity)
-
-        return result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate
-
-    # %% [9]
-    from joblib import Parallel, delayed
-    import random
-
-    def shuffule_spi_test(x, y, times, spikes_times, n_itters):
-        maps = mapp.SpatialMap(box_size=[1.0, 1.0], bin_size=0.05, smoothing=0.05)
-        max_shift = np.median(times)
-        occupancy_map = maps.occupancy_map(x, y, times)
-        px = occupancy_map / np.sum(occupancy_map)
-
-        def single_iteration(_):
-            value = random.uniform(0, max_shift)
-            new_spikes_times = []
-            for t in spikes_times:
-                if (t + value) < spikes_times[-1]:
-                    new_spikes_times.append(t + value)
-                else:
-                    new_spikes_times.append((spikes_times[-1] - (t + value)))
-
-            rate_map = maps.rate_map(x, y, times, new_spikes_times)
-            information, sparsity, selectivity, mean_rate = map_stats_pdf(rate_map, px)
-            return (information['rate'], information['content'], sparsity, selectivity)
-
-        # Parallel execution
-        results = Parallel(n_jobs=-1)(delayed(single_iteration)(i) for i in range(n_itters))
-
-        # Unpack results
-        result_info_rate = [r[0] for r in results]
-        result_content_rate = [r[1] for r in results]
-        result_sparsity_rate = [r[2] for r in results]
-        result_selectivity_rate = [r[3] for r in results]
-
-        return result_info_rate, result_content_rate, result_sparsity_rate, result_selectivity_rate
+    # coherence and shuffule_spi_test are functions of this module
 
 
 STEPS = ("functional_place_cells",)

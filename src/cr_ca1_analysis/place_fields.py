@@ -17,7 +17,6 @@ from cr_ca1_analysis import paths
 # ================================================================================================
 # corr_cc
 # ================================================================================================
-from pycircstat.descriptive import mean, resultant_vector_length
 import numpy as np
 import numpy as np
 from scipy.stats import norm
@@ -85,6 +84,8 @@ def corr_cc_uniform(a, b):
 	 berens@tuebingen.mpg.de - www.kyb.mpg.de/~berens
 	'''
 
+	from pycircstat.descriptive import resultant_vector_length
+
 	n = len(a)
 	a_bar = np.mean(a)
 	b_bar = np.mean(b)
@@ -119,7 +120,6 @@ def corr_cc_uniform(a, b):
 # ================================================================================================
 import numpy as np
 from scipy.optimize import fminbound
-from pycircstat import rayleigh, corrcc
 
 
 def model(x, slope, phi0):
@@ -264,6 +264,8 @@ def cl_corr(x, phase, min_slope, max_slope, ci=.05, bootstrap_iter=1000, return_
         RR : float
             goodness of fit
     '''
+    from pycircstat import rayleigh, corrcc
+
     phi0, slope, RR = cl_regression(x, phase, min_slope, max_slope) # fit line to data
     circ_x = np.mod(2 * np.pi * abs(slope) * x, 2 * np.pi) # convert linear variable to circular one
 
@@ -1268,15 +1270,10 @@ Needs the data to run; the data locations are read from `cr_ca1_analysis.paths`.
 """
 
 
-def run_visualize_precession():
-    # %% [0]
-    import pandas as pd
-
-    # Load Good units
-    df_loaded = pd.read_pickle(paths.project("tables/functional_properties_with_python_measurements_pycirc.pkl"))
-    df_loaded 
-
-    # %% [1]
+def remove_duplicate_columns(df_loaded):
+    """Keep one column of each group of columns that differ only by a suffix ``_x``, ``_y`` or
+    ``_z`` (left by merges): the first of the group, named without the suffix. Returns a new table
+    with a default index."""
     def get_base_name(col):
         # Remove suffixes such as _x, _y, _z
         return col.rsplit('_', 1)[0] if '_' in col and col.endswith(('_x', '_y', '_z')) else col
@@ -1306,6 +1303,19 @@ def run_visualize_precession():
 
     # 4. Optional: reset the index
     df_cleaned = df_cleaned.reset_index(drop=True)
+    return df_cleaned
+
+
+def run_visualize_precession():
+    # %% [0]
+    import pandas as pd
+
+    # Load Good units
+    df_loaded = pd.read_pickle(paths.project("tables/functional_properties_with_python_measurements_pycirc.pkl"))
+    df_loaded 
+
+    # %% [1]
+    df_cleaned = remove_duplicate_columns(df_loaded)
     df_cleaned.to_pickle(paths.project("tables/functional_properties_with_python_measurements_pycirc.pkl"))
 
 
