@@ -112,6 +112,7 @@ def test_every_file_under_src_is_tracked():
         pytest.skip("not a git work tree")
     on_disk = {p.relative_to(ROOT).as_posix() for p in SRC.rglob("*")
                if p.is_file() and "__pycache__" not in p.parts and p.suffix not in BINARY_SUFFIXES
+               and not any(part.endswith(".egg-info") for part in p.parts)  # written by pip install -e
                and p.name not in (".DS_Store", "Thumbs.db")}  # files the operating system leaves behind
     assert sorted(on_disk - tracked) == []
 
